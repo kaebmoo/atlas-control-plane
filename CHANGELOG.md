@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Governance guarantee matrix** (`docs/specs/guarantee-matrix.md`, plan stage E1):
+  every governance claim has an id (`GM-01`…`GM-28`), one level (`enforced-atlas`,
+  `enforced-worker`, `declared`, `not-guaranteed`), its mechanism, the hermetic check
+  that proves it and its limits. New gate check `scripts/check_guarantees.py` validates
+  the matrix citations and runs a hand-written role × route permission matrix (including
+  approval decisions denied to `viewer`/`auditor`) against a real hermetic server. No
+  behavior change in `atlas/`.
 - **Deliveries view in the embedded dashboard** (admin/operator/auditor): the
   outbound ledger — approval reminders and run-completion webhooks — with
   status filter chips, an attention nav badge counting `failed` (dead-lettered)

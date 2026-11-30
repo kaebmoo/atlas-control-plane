@@ -105,6 +105,8 @@
   endpoint/auth matrix, SSE events, sync busy semantics, and per-worker sync gate
 - [Threat Model & Deployment Assumptions](specs/threat-model.md) — trust boundaries, accepted
   residual risks (owner + re-open trigger), and the definition-of-done stop criterion
+- [Governance Guarantee Matrix](specs/guarantee-matrix.md) — governance claims, enforcement
+  levels, gate evidence, and explicit limits
 - [Low-findings backlog](specs/backlog.md) — Low items that do not block sign-off (DoD #7),
   each with an owner and a promote-to-work trigger
 - [Workflow Definition JSON Schema](specs/workflow-definition.schema.json)
@@ -220,6 +222,7 @@ docs/
 │   ├── pack-format.md
 │   ├── input-adapter-contract.md
 │   ├── thclaws-worker-contract.md
+│   ├── guarantee-matrix.md
 │   ├── workflow-visual-builder-spec-th.md
 │   ├── workflow-visual-builder-spec-en.md
 │   ├── workflow-definition.schema.json
