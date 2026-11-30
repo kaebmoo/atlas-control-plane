@@ -26,6 +26,21 @@ trigger that re-opens it.
 - **No built-in TLS.** A reverse proxy terminates TLS and may add request limits; Atlas binds
   loopback/private by default.
 
+## Audit chain integrity
+
+Atlas writes an unkeyed SHA-256 chain in the same transaction as each audit row.
+The chain needs no key custody or rotation. Local verification detects modifications,
+deletions or reordering that leave the chain internally inconsistent.
+`GET /api/audit/verify` requires `audit.read` and reports the current head. The signed
+audit export also carries the head and uses HMAC-SHA256 with `ATLAS_SECRET_KEY`. A holder
+of that shared key can also sign an export.
+
+A consistent rewrite of the unkeyed chain passes local verification. To detect a
+rewrite of covered rows, the operator must compare the hash at the original head ID
+with a trusted head recorded earlier outside the database. A missing row at that ID
+also indicates a mismatch. Truncation or consistent rewriting of a tail that no
+recorded head covers is undetectable. [Audit chain](../concepts-en.md#16-audit-chain)
+
 ## Trust boundaries
 
 | Actor | Trust | Enforcement |

@@ -40,6 +40,7 @@ ROLE_ROUTES = (
     ("POST", "/api/workflows", {"name": "Role check", "graph": JOIN_GRAPH}, (True, True, False, False)),
     ("PUT", "/api/workflows/{workflow}", {"name": "Updated role check"}, (True, True, False, False)),
     ("GET", "/api/audit", None, (True, False, False, True)),
+    ("GET", "/api/audit/verify", None, (True, False, False, True)),
     ("GET", "/api/usage", None, (True, False, False, True)),
     ("GET", "/api/users", None, (True, False, False, False)),
     ("POST", "/api/users", {"username": "created-by-{role}", "password": "check-password", "role": "viewer"}, (True, False, False, False)),
@@ -207,7 +208,7 @@ def wait_for_idle(runtime: AtlasRuntime) -> None:
 
 
 def check_audit_api(runtime: AtlasRuntime, base: str) -> None:
-    """Characterize audited API actions, without locking in the run-control audit gap."""
+    """Characterize representative audited API actions."""
     user = runtime.db.create_user("audit-admin", "check-password", "admin")
     _, token = runtime.db.create_api_token(user["id"], "audit check")
 

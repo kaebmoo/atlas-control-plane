@@ -671,6 +671,7 @@ Internal event triggers are fired by Atlas and cannot be fired manually.
 - `POST /api/workflow-triggers/{id}/fire`
 - `GET /api/workflow-triggers/{id}/events`
 - `GET /api/audit`
+- `GET /api/audit/verify` (admin/auditor only)
 - `GET /api/usage?from=&to=&format=json|csv` (admin/auditor only)
 - `GET /api/metrics` (aggregate operational counters; any authenticated role)
 - `GET /api/deliveries?run_id=&status=` (list outbound deliveries; operator/auditor)
@@ -800,10 +801,14 @@ ATLAS_SECRET_KEY='<secret>' python3 -m atlas.usage export usage-2026-06.json \
   --from 2026-06-01 --to 2026-06-30
 
 ATLAS_SECRET_KEY='<secret>' python3 -m atlas.usage verify usage-2026-06.json
+
+ATLAS_SECRET_KEY='<secret>' python3 -m atlas.usage audit-export audit.json
+
+ATLAS_SECRET_KEY='<secret>' python3 -m atlas.usage audit-verify audit.json
 ```
 
-`--db /path/to/atlas.sqlite` overrides `ATLAS_DB` for export. Atlas emits raw
-usage/CDR source data only; Atlas does not rate usage or issue invoices.
+`--db /path/to/atlas.sqlite` overrides `ATLAS_DB` for both export commands. Atlas
+emits raw usage/CDR source data only; Atlas does not rate usage or issue invoices.
 
 ## Security Notes
 

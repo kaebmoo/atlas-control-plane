@@ -231,6 +231,7 @@ bundle ที่ portable — ตั้งค่าใหม่ต่อ instanc
 | POST | `/api/workflow-triggers/{trigger_id}/fire` | fire manual/schedule/webhook (`202`) |
 | GET | `/api/workflow-triggers/{trigger_id}/events` | trigger event history |
 | GET | `/api/audit?limit=100&from=&to=&format=json\|csv` | audit log / export CSV |
+| GET | `/api/audit/verify` | ตรวจ audit chain ในฐานข้อมูลและคืนค่า head (admin/auditor) |
 | GET | `/api/usage?from=&to=&format=json\|csv` | raw usage ledger (เฉพาะ admin/auditor) |
 | GET | `/api/metrics` | ตัวเลขสรุปเชิงปฏิบัติการ (ทุก role ที่ authenticate แล้ว) |
 
@@ -829,6 +830,11 @@ side effect ซ้ำอย่างชัดเจน:
 {"retry_interrupted":true}
 ```
 
+เมื่อ pause, resume ตามปกติ หรือ cancel เปลี่ยนสถานะ ระบบเขียน audit row หนึ่งแถวโดยระบุผู้เรียก
+และใช้ action `workflow_run.paused`, `workflow_run.resumed` หรือ `workflow_run.cancelled` ตามลำดับ
+แถวของ cancel ระบุ ID ของ approval ที่ค้างและถูกยกเลิกโดยคำขอนั้นใน `details.cancelled_approval_ids`
+การอนุญาตให้ retry ระหว่าง recovery ยังคงใช้ `workflow.recovery_retry_authorized`
+
 ## 9. Artifacts และ Files
 
 ### Global listing
@@ -988,7 +994,8 @@ satisfy interface ได้ จะบันทึก event เป็น `failed`
 curl -sS "$BASE_URL/api/audit?limit=100"
 ```
 
-แต่ละ entry มี `action`, `actor`, `resource_type`, `resource_id`, `details`, `created_at`
+แต่ละ entry แบบ JSON มี `id`, `action`, `actor`, `resource_type`, `resource_id`, `details`,
+`created_at`, `prev_hash` และ `row_hash`
 request ที่ authenticate แล้วใช้ username ส่วน explicit loopback dev/background work อาจใช้
 `local` ไม่มี endpoint ลบ audit (append-only โดยตั้งใจ)
 
@@ -1000,6 +1007,16 @@ request ที่ authenticate แล้วใช้ username ส่วน expli
 curl -sS -H 'Authorization: Bearer <token>' \
   "$BASE_URL/api/audit?from=2026-06-01&to=2026-06-30&format=csv"
 ```
+
+`GET /api/audit/verify` ใช้สิทธิ์ `audit.read` (admin หรือ auditor) และตรวจ log ทั้งหมดตาม ID
+จากน้อยไปมาก ระบบคืน HTTP 200 พร้อม `{ok, count, head_id, head_hash, first_bad_id}`
+`count` คือจำนวนแถวที่จัดเก็บ และค่า head มาจากแถวล่าสุดที่จัดเก็บแม้ `ok` เป็น false
+ค่า head ทั้งสองเป็น null เมื่อ log ว่าง และ `head_hash` เป็น null เช่นกันหากอ่านแฮชที่จัดเก็บ
+เป็นข้อความไม่ได้ `first_bad_id` เป็น null เมื่อ chain ผ่านการตรวจสอบ หากลบแถวตรงกลาง
+`first_bad_id` จะระบุแถวแรกที่ยังอยู่และมีลิงก์ขาด
+
+CSV รูปแบบเดิมไม่มีลายเซ็น ดูการเข้ารหัสแบบ canonical ไฟล์ JSON ที่ลงลายเซ็น
+และข้อจำกัดของการตรวจ chain ในฐานข้อมูลที่ [Audit chain](../concepts-th.md#16-audit-chain)
 
 `GET /api/metrics` คืนตัวเลขสรุปเชิงปฏิบัติการสำหรับ dashboard และการ scrape จาก
 Fleet — จำนวนตาม state ของ workers/jobs/workflow runs, ยอดรวม definition/trigger/
@@ -1197,6 +1214,8 @@ approval ของ `human_gate` ที่ยังไม่ถูกตัดส
 ledger จะได้ยังตอบคำถาม "การเตือนจริงส่งออกไปหรือยัง" ได้ตรง ๆ — และ body มี `test: true` เพื่อให้
 ผู้รับเลือกที่จะไม่ปลุกใครได้ มีแค่กรณีที่ยังไม่ได้ตั้ง URL เท่านั้นที่เป็น 400 ส่วนความล้มเหลวอื่นทั้งหมด — รวมถึงไม่มี
 `ATLAS_SECRET_KEY` และ host ที่ไม่อยู่ใน allowlist — เป็น 200 พร้อม `ok: false` และเหตุผล
+ทุกครั้งที่มีผลการทดสอบ ระบบเขียน audit row `workflow.approval_webhook_tested` หนึ่งแถว
+โดยระบุผู้เรียกและผลแบบ boolean ใน `details.ok`
 
 มีตัวอย่าง receiver ที่รันได้จริงอยู่ที่ `poc/approval_reminder_receiver.py` (Python stdlib)
 ครอบทั้งการตรวจลายเซ็น การกัน delivery ซ้ำ และการ routing — แนะนำให้เริ่มจากไฟล์นั้นแทนการอ่าน
@@ -1238,7 +1257,7 @@ body ด้านบนคือสัญญาที่ประกาศแล
 
 ## 15. OpenAPI 3.1
 
-[openapi.yaml](openapi.yaml) ระบุ 63 paths และ 83 operations พร้อม security schemes,
+[openapi.yaml](openapi.yaml) ระบุ 64 paths และ 84 operations พร้อม security schemes,
 parameters, request bodies, response wrappers และ schema references ใช้กับ Swagger UI,
 Redoc, code generator หรือ contract tests ได้
 

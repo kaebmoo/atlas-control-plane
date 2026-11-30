@@ -1051,7 +1051,8 @@ paths:
         ATLAS_APPROVAL_WEBHOOK_URL), signs a probe body carrying `test: true`, and sends it
         inline. Writes no delivery row, so the ledger keeps answering "did a real reminder go
         out". A receiver that refuses is a 200 with `ok: false` and the reason; only a missing
-        configuration is a 400.
+        configuration is a 400. A reported probe outcome is audited as
+        `workflow.approval_webhook_tested` with the caller and the boolean `ok` result.
       responses:
         '200':
           description: Probe outcome
@@ -1356,6 +1357,7 @@ paths:
       tags: [Workflow Runs]
       operationId: pauseWorkflowRun
       summary: Pause a running workflow
+      description: A state change is audited as `workflow_run.paused`.
       responses:
         '200': {$ref: '#/components/responses/RunResponse'}
         default: {$ref: '#/components/responses/Error'}
@@ -1366,6 +1368,7 @@ paths:
       tags: [Workflow Runs]
       operationId: resumeWorkflowRun
       summary: Resume a paused run or authorize recovery retry
+      description: An ordinary resume is audited as `workflow_run.resumed`.
       requestBody:
         content:
           application/json:
@@ -1383,6 +1386,9 @@ paths:
       tags: [Workflow Runs]
       operationId: cancelWorkflowRun
       summary: Cancel a non-terminal workflow run
+      description: >-
+        A state change is audited as `workflow_run.cancelled`, including the IDs of
+        pending approvals cancelled by the request in `details.cancelled_approval_ids`.
       responses:
         '200': {$ref: '#/components/responses/RunResponse'}
         default: {$ref: '#/components/responses/Error'}
@@ -1771,6 +1777,7 @@ paths:
       description: |
         `from`/`to` bound entries by created_at (inclusive; ISO-8601 date or
         timestamp). `format=csv` exports the same rows for compliance hand-off.
+        JSON entries include `prev_hash` and `row_hash`. Requires `audit.read` (admin or auditor).
       parameters:
         - {$ref: '#/components/parameters/Limit100'}
         - {$ref: '#/components/parameters/UsageFrom'}
@@ -1787,6 +1794,31 @@ paths:
                   audit: {type: array, items: {$ref: '#/components/schemas/AuditEntry'}}
             text/csv:
               schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+
+  /api/audit/verify:
+    get:
+      tags: [Audit]
+      operationId: verifyAuditChain
+      summary: Verify the complete local audit chain
+      description: >-
+        Requires `audit.read` (admin or auditor). Reports the stored head and the first
+        inconsistent row in ascending ID order, if any. Compare a previously recorded
+        head at its original ID to detect changes that preserve the local chain.
+      responses:
+        '200':
+          description: Audit chain report, including when verification fails
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, count, head_id, head_hash, first_bad_id]
+                properties:
+                  ok: {type: boolean}
+                  count: {type: integer, minimum: 0}
+                  head_id: {type: [integer, 'null'], description: Largest stored ID. Null for an empty log.}
+                  head_hash: {type: [string, 'null'], description: Stored hash at head_id. Null if empty or unreadable as text.}
+                  first_bad_id: {type: [integer, 'null'], description: First stored row that fails verification.}
         default: {$ref: '#/components/responses/Error'}
 
   /api/metrics:
@@ -2728,4 +2760,6 @@ components:
         resource_id: {type: string}
         details: {type: object, additionalProperties: true}
         created_at: {type: string, format: date-time}
+        prev_hash: {type: string, description: Previous row hash or 64 zeroes for the first row.}
+        row_hash: {type: string, description: Lowercase hexadecimal SHA-256 of the chained row.}
       additionalProperties: true

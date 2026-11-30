@@ -27,6 +27,7 @@
 13. [การตัดสินใจและการอนุมัติโดยผู้ใช้](#13-การตัดสินใจและการอนุมัติโดยผู้ใช้)
 14. [Usage metering](#14-usage-metering)
 15. [Fleet, packs, BYOK และ health](#15-fleet-packs-byok-และ-health)
+16. [Audit chain](#16-audit-chain)
 
 ---
 
@@ -572,3 +573,32 @@ Atlas เขียน usage event `job` หนึ่งรายการต่�
   [Managed Inference Gateway](specs/managed-inference.md)
 - **Health (`/healthz`)** — endpoint liveness แบบไม่ต้อง auth คืนสถานะ + version ใช้โดย
   Fleet ในการ provision และติดตาม instance
+
+## 16. Audit chain
+
+Atlas เชื่อมแถว audit ตาม `id` จากน้อยไปมาก และคำนวณค่าแฮชใน transaction เดียวกับที่เพิ่มแถว
+migration คำนวณค่าแฮชให้แถวเดิมตามลำดับเดียวกัน
+
+`row_hash` คือค่าแฮช SHA-256 ในรูปเลขฐานสิบหกตัวพิมพ์เล็ก โดยคำนวณจาก `prev_hash` แบบ ASCII
+ต่อด้วยไบต์ UTF-8 ของ JSON array แบบกระชับตามลำดับฟิลด์
+`[id, action, actor, resource_type, resource_id, details, created_at]`
+ใช้รูปแบบการเข้ารหัสของ Python `json.dumps(fields, ensure_ascii=True, separators=(",", ":"))`
+แปลง ID จำนวนเต็มเป็นสตริงเลขฐานสิบ และเข้ารหัสฟิลด์อื่นเป็นสตริงตามที่จัดเก็บ
+(SQL NULL เป็น JSON `null` ซึ่งต่างจาก `""`) สมาชิก `details` ใช้ TEXT เดิมที่จัดเก็บไว้
+รวมช่องว่างและอักขระ escape ทั้งหมด `prev_hash` ของแถวแรกคือเลขศูนย์แบบ ASCII 64 ตัว
+
+`GET /api/audit/verify` และ `python3 -m atlas.admin audit-verify` ตรวจความสอดคล้องของ chain
+ในฐานข้อมูลและรายงาน head ปัจจุบัน คำสั่ง admin คืน exit code ที่ไม่ใช่ศูนย์เมื่อ chain ขาด
+ไฟล์ export ที่ลงลายเซ็นเก็บ chain ที่ตรวจแล้วทั้งหมดตามลำดับ ID สตริง `details` ที่จัดเก็บ
+และ ID กับแฮชของ head จาก snapshot เดียวกัน ตั้ง `ATLAS_SECRET_KEY` ใน environment
+เพื่อลงลายเซ็นและตรวจสอบไฟล์ด้วย HMAC-SHA256
+
+```bash
+python3 -m atlas.usage audit-export audit.json
+python3 -m atlas.usage audit-verify audit.json
+```
+
+ตัว chain ใช้แฮชแบบไม่มีคีย์ การเทียบกับ head ที่บันทึกไว้ก่อนหน้า ณ ID เดิม
+ทำให้ตรวจพบการแก้ไข การลบ หรือการสลับลำดับของแถวที่ head นั้นครอบคลุม
+ระบบตรวจไม่พบการตัดทิ้งหรือเขียนใหม่ในส่วนท้ายที่ไม่เคยมี head อ้างอิง
+การบันทึก head นอกเครื่องเป็นงานในอนาคต [Threat model](specs/threat-model.md#audit-chain-integrity)

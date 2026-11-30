@@ -14,7 +14,7 @@ import warnings
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from .auth import generate_api_token, hash_api_token, hash_password, verify_password
 
@@ -34,6 +34,8 @@ USER_STATUSES = frozenset({"active", "disabled"})
 WORKFLOW_STATUSES = frozenset({"draft", "active", "disabled"})
 _WORKER_TOKEN_MARKER = "atlasenc:v1:"
 _AUDIT_ACTOR = contextvars.ContextVar("atlas_audit_actor", default="local")
+_AUDIT_GENESIS = "0" * 64
+_AUDIT_TEXT_FIELDS = ("action", "actor", "resource_type", "resource_id", "details", "created_at")
 
 
 class WorkflowVersionConflict(ValueError):
@@ -492,7 +494,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
   resource_type TEXT NOT NULL,
   resource_id TEXT NOT NULL,
   details TEXT NOT NULL DEFAULT '{}',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  prev_hash TEXT NOT NULL DEFAULT '',
+  row_hash TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at DESC);
@@ -773,6 +777,60 @@ def _migration_017_approval_sla(conn: sqlite3.Connection) -> None:
     _add_missing_columns(conn, "deliveries", {"payload": "TEXT"})
 
 
+def _audit_row_hash(prev_hash: str, row: sqlite3.Row) -> str:
+    # The stored details string is an element of this array, never parsed as JSON.
+    canonical = encode_json([str(row["id"]), *(row[field] for field in _AUDIT_TEXT_FIELDS)])
+    return hashlib.sha256((prev_hash + canonical).encode("utf-8")).hexdigest()
+
+
+def _migration_018_audit_chain(conn: sqlite3.Connection) -> None:
+    _add_missing_columns(conn, "audit_log", {"prev_hash": "TEXT NOT NULL DEFAULT ''", "row_hash": "TEXT NOT NULL DEFAULT ''"})
+    prev_hash = _AUDIT_GENESIS
+    for row in conn.execute("SELECT * FROM audit_log ORDER BY id"):
+        row_hash = row["row_hash"]
+        if row_hash == "" and row["prev_hash"] == "":
+            row_hash = _audit_row_hash(prev_hash, row)
+            conn.execute("UPDATE audit_log SET prev_hash = ?, row_hash = ? WHERE id = ?", (prev_hash, row_hash, row["id"]))
+        prev_hash = row_hash
+
+
+def _read_audit_rows(conn: sqlite3.Connection) -> sqlite3.Cursor:
+    def decode_text(raw: bytes) -> str | bytes:
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            # Let verification report the row id even if a SQLite edit corrupted its TEXT.
+            return raw
+
+    conn.text_factory = decode_text
+    return conn.execute("SELECT * FROM audit_log ORDER BY id")
+
+
+def _verify_audit_rows(rows: Iterable[sqlite3.Row]) -> dict[str, Any]:
+    count = 0
+    head_id = head_hash = first_bad_id = None
+    prev_hash = _AUDIT_GENESIS
+    for row in rows:
+        count += 1
+        head_id = row["id"]
+        stored_hash = row["row_hash"]
+        head_hash = stored_hash if isinstance(stored_hash, str) else None
+        if first_bad_id is None and (
+            row["prev_hash"] != prev_hash
+            or any(row[field] is not None and not isinstance(row[field], str) for field in _AUDIT_TEXT_FIELDS)
+            or head_hash != _audit_row_hash(prev_hash, row)
+        ):
+            first_bad_id = head_id
+        prev_hash = stored_hash
+    return {
+        "ok": first_bad_id is None,
+        "count": count,
+        "head_id": head_id,
+        "head_hash": head_hash,
+        "first_bad_id": first_bad_id,
+    }
+
+
 # Ordered, append-only migration steps. A step is either a SQL string (run via
 # executescript) or a callable(conn). The 1-based index is the schema version.
 # Every step MUST be idempotent on its own: SCHEMA is all CREATE ... IF NOT EXISTS,
@@ -798,6 +856,7 @@ MIGRATIONS: list[str | Any] = [
     _migration_015_workflow_interface,
     _migration_016_workflow_status_backfill,
     _migration_017_approval_sla,
+    _migration_018_audit_chain,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -859,26 +918,36 @@ class Database:
             _AUDIT_ACTOR.reset(token)
 
     _AUDIT_INSERT = """
-        INSERT INTO audit_log(action, actor, resource_type, resource_id, details, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO audit_log(action, actor, resource_type, resource_id, details, created_at, prev_hash)
+        VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1), ?))
         """
 
-    @staticmethod
-    def _audit_values(
-        action: str, resource_type: str, resource_id: str, details: Any = None, actor: str | None = None
-    ) -> tuple[Any, ...]:
-        return (
-            action,
-            actor or _AUDIT_ACTOR.get(),
-            resource_type,
-            resource_id,
-            encode_json(details or {}),
-            now_iso(),
+    def _append_audit(
+        self, conn: sqlite3.Connection, action: str, resource_type: str, resource_id: str,
+        details: Any = None, actor: str | None = None, *, created_at: str | None = None,
+    ) -> None:
+        """Append under the caller's DB lock and transaction, using SQLite's assigned id."""
+        cursor = conn.execute(
+            self._AUDIT_INSERT,
+            (action, actor or _AUDIT_ACTOR.get(), resource_type, resource_id,
+             encode_json(details or {}), created_at or now_iso(), _AUDIT_GENESIS),
         )
+        row = conn.execute("SELECT * FROM audit_log WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        conn.execute("UPDATE audit_log SET row_hash = ? WHERE id = ?", (_audit_row_hash(row["prev_hash"], row), row["id"]))
 
     def audit(self, action: str, resource_type: str, resource_id: str, details: Any = None, actor: str | None = None) -> None:
         with self._lock, self.connect() as conn:
-            conn.execute(self._AUDIT_INSERT, self._audit_values(action, resource_type, resource_id, details, actor))
+            self._append_audit(conn, action, resource_type, resource_id, details, actor)
+
+    def verify_audit_chain(self) -> dict[str, Any]:
+        with self.connect() as conn:
+            return _verify_audit_rows(_read_audit_rows(conn))
+
+    def audit_export_snapshot(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Read the raw rows and their head from the same SQLite snapshot."""
+        with self.connect() as conn:
+            rows = _read_audit_rows(conn).fetchall()
+        return _verify_audit_rows(rows), [dict(row) for row in rows]
 
     def list_audit(
         self,
@@ -1183,11 +1252,8 @@ class Database:
             ).fetchall()
             for row in expired:
                 conn.execute("UPDATE api_tokens SET revoked_at = ? WHERE id = ?", (created_at, row["id"]))
-                conn.execute(
-                    self._AUDIT_INSERT,
-                    self._audit_values(
-                        "auth.session_expired", "api_token", row["id"], {"reason": "login_cleanup"}, "system:token-lifecycle"
-                    ),
+                self._append_audit(
+                    conn, "auth.session_expired", "api_token", row["id"], {"reason": "login_cleanup"}, "system:token-lifecycle"
                 )
             conn.execute(
                 """
@@ -1203,15 +1269,9 @@ class Database:
             ).fetchall()
             for row in active[max_active_sessions:]:
                 conn.execute("UPDATE api_tokens SET revoked_at = ? WHERE id = ?", (created_at, row["id"]))
-                conn.execute(
-                    self._AUDIT_INSERT,
-                    self._audit_values(
-                        "auth.session_cap_revoked",
-                        "api_token",
-                        row["id"],
-                        {"max_active_sessions": max_active_sessions},
-                        "system:token-lifecycle",
-                    ),
+                self._append_audit(
+                    conn, "auth.session_cap_revoked", "api_token", row["id"],
+                    {"max_active_sessions": max_active_sessions}, "system:token-lifecycle",
                 )
         self.audit(
             "auth.session_create",
@@ -1273,9 +1333,8 @@ class Database:
                     (current, row["token_id"]),
                 )
                 action = "auth.session_expired" if row["purpose"] == "session" else "api_token.expired"
-                conn.execute(
-                    self._AUDIT_INSERT,
-                    self._audit_values(action, "api_token", row["token_id"], {"expires_at": row["expires_at"]}, "system:token-lifecycle"),
+                self._append_audit(
+                    conn, action, "api_token", row["token_id"], {"expires_at": row["expires_at"]}, "system:token-lifecycle",
                 )
                 return None
             conn.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (current, row["token_id"]))
@@ -1511,7 +1570,10 @@ class Database:
         with self._lock, self.connect() as conn:
             conn.execute(f"UPDATE workflow_runs SET {assignments} WHERE id = ?", list(fields.values()) + [run_id])  # nosec B608
 
-    def finalize_workflow_run(self, run_id: str, state: str, allowed_from: tuple[str, ...] | None = None, **fields: Any) -> bool:
+    def finalize_workflow_run(
+        self, run_id: str, state: str, allowed_from: tuple[str, ...] | None = None,
+        *, audit_action: str | None = None, **fields: Any,
+    ) -> bool:
         """Atomically transition a run's state via a single check-and-set UPDATE. Returns True
         iff THIS call performed the transition.
 
@@ -1520,11 +1582,13 @@ class Database:
         - allowed_from=(...): permit ONLY from those exact states. The runner's success/failure
           finish passes ('running',), so a runner draining to empty can NEVER overwrite a run
           another path just moved to paused / waiting_for_human / recovery_required (nor a
-          concurrent cancel), and can't double-emit run_finished / usage."""
+          concurrent cancel), and can't double-emit run_finished / usage.
+        Audited control transitions record the change and any approval cancellations atomically."""
         for key in ("current_nodes", "counters"):
             if key in fields:
                 fields[key] = encode_json(fields[key])
-        fields = {"state": state, **fields, "updated_at": now_iso()}
+        now = now_iso()
+        fields = {"state": state, **fields, "updated_at": now}
         assignments = _set_clause(fields)
         if allowed_from is None:
             predicate, extra = "state NOT IN ('succeeded', 'failed', 'cancelled')", []
@@ -1535,7 +1599,14 @@ class Database:
                 f"UPDATE workflow_runs SET {assignments} WHERE id = ? AND {predicate}",  # nosec B608
                 list(fields.values()) + [run_id] + extra,
             )
-        return cursor.rowcount > 0
+            if not cursor.rowcount:
+                return False
+            if audit_action is not None:
+                details = {}
+                if state == "cancelled":
+                    details["cancelled_approval_ids"] = self._cancel_pending_approvals(conn, run_id, now)
+                self._append_audit(conn, audit_action, "workflow_run", run_id, details)
+            return True
 
     def create_workflow_node(self, payload: dict[str, Any]) -> dict[str, Any]:
         node_id = payload.get("id") or new_id("wfn")
@@ -1779,14 +1850,16 @@ class Database:
         self.audit("approval.chosen", "approval", approval_id, {"run_id": approval["run_id"], "node_key": approval["node_key"], "choice": choice})
         return self.get_approval(approval_id) or {}
 
-    def cancel_pending_approvals(self, run_id: str) -> int:
-        now = now_iso()
-        with self._lock, self.connect() as conn:
-            cursor = conn.execute(
-                "UPDATE approvals SET state = 'cancelled', decided_at = ?, updated_at = ? WHERE run_id = ? AND state = 'pending'",
-                (now, now, run_id),
-            )
-        return cursor.rowcount
+    @staticmethod
+    def _cancel_pending_approvals(conn: sqlite3.Connection, run_id: str, now: str) -> list[str]:
+        ids = [row["id"] for row in conn.execute(
+            "SELECT id FROM approvals WHERE run_id = ? AND state = 'pending' ORDER BY id", (run_id,)
+        )]
+        conn.execute(
+            "UPDATE approvals SET state = 'cancelled', decided_at = ?, updated_at = ? WHERE run_id = ? AND state = 'pending'",
+            (now, now, run_id),
+        )
+        return ids
 
     def create_workflow_trigger(self, payload: dict[str, Any]) -> dict[str, Any]:
         trigger_id = payload.get("id") or new_id("wtr")
@@ -2023,10 +2096,7 @@ class Database:
             if current is None or current["state"] in RUN_TERMINAL_STATES:
                 return None
             conn.execute(self._ARTIFACT_INSERT, row)
-            conn.execute(
-                self._AUDIT_INSERT,
-                self._audit_values("artifact.create", "artifact", row[0], {"run_id": row[1], "key": row[3]}),
-            )
+            self._append_audit(conn, "artifact.create", "artifact", row[0], {"run_id": row[1], "key": row[3]})
         return self.get_artifact(row[0]) or {}
 
     def create_artifacts(self, payloads: list[dict[str, Any]]) -> list[str]:
@@ -2040,13 +2110,8 @@ class Database:
         # deleted files.
         with self._lock, self.connect() as conn:
             conn.executemany(self._ARTIFACT_INSERT, rows)
-            conn.executemany(
-                self._AUDIT_INSERT,
-                [
-                    self._audit_values("artifact.create", "artifact", row[0], {"run_id": row[1], "key": row[3]})
-                    for row in rows
-                ],
-            )
+            for row in rows:
+                self._append_audit(conn, "artifact.create", "artifact", row[0], {"run_id": row[1], "key": row[3]})
         return [row[0] for row in rows]
 
     def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
@@ -2888,7 +2953,6 @@ class Database:
         # no published file_ref rows and lets it reclaim all blobs.
         artifact_rows = [self._artifact_row(payload) for payload in artifacts or []]
         now = finished_at or now_iso()
-        actor = _AUDIT_ACTOR.get()
         with self._lock, self.connect() as conn:
             cursor = conn.execute(
                 "UPDATE jobs SET "
@@ -2916,13 +2980,10 @@ class Database:
                 error = None
             if final == "succeeded" and artifact_rows:
                 conn.executemany(self._ARTIFACT_INSERT, artifact_rows)
-                conn.executemany(
-                    self._AUDIT_INSERT,
-                    [
-                        self._audit_values("artifact.create", "artifact", row[0], {"run_id": row[1], "key": row[3]})
-                        for row in artifact_rows
-                    ],
-                )
+                for artifact in artifact_rows:
+                    self._append_audit(
+                        conn, "artifact.create", "artifact", artifact[0], {"run_id": artifact[1], "key": artifact[3]},
+                    )
             seq_row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM job_events WHERE job_id = ?", (job_id,)
             ).fetchone()
@@ -2948,10 +3009,7 @@ class Database:
             if error:
                 _event("error", {"error": error})
             details = {**(audit_details or {}), **({"error": error} if error else {})}
-            conn.execute(
-                "INSERT INTO audit_log(action, actor, resource_type, resource_id, details, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (f"job.{final}", actor, "job", job_id, encode_json(details), now),
-            )
+            self._append_audit(conn, f"job.{final}", "job", job_id, details, created_at=now)
             if usage_payload is not None:
                 merged = {**usage_payload, "status": final}
                 if merged.get("run_id") is None:

@@ -237,6 +237,7 @@ after import via `PUT /api/workflows/{id}`.
 | POST | `/api/workflow-triggers/{trigger_id}/fire` | Fire manual/schedule/webhook (`202`) |
 | GET | `/api/workflow-triggers/{trigger_id}/events` | Trigger event history |
 | GET | `/api/audit?limit=100&from=&to=&format=json\|csv` | Audit log / CSV export |
+| GET | `/api/audit/verify` | Verify the local audit chain and return its head (admin/auditor) |
 | GET | `/api/usage?from=&to=&format=json\|csv` | Raw usage ledger (admin/auditor only) |
 | GET | `/api/metrics` | Aggregate operational counters (any authenticated role) |
 
@@ -879,6 +880,11 @@ explicit acceptance of duplicate-side-effect risk:
 {"retry_interrupted":true}
 ```
 
+A state-changing pause, ordinary resume, or cancel writes one audit row with the caller as
+`workflow_run.paused`, `workflow_run.resumed`, or `workflow_run.cancelled`. The cancel row lists
+the pending approvals cancelled by that request in `details.cancelled_approval_ids`.
+Recovery retry authorization continues to use `workflow.recovery_retry_authorized`.
+
 ## 9. Artifacts and Files
 
 ### Global listing
@@ -1047,8 +1053,8 @@ wedging the schedule slot.
 curl -sS "$BASE_URL/api/audit?limit=100"
 ```
 
-Each entry contains `action`, `actor`, `resource_type`, `resource_id`, `details`,
-and `created_at`. Authenticated requests use the username; explicit loopback
+Each JSON entry contains `id`, `action`, `actor`, `resource_type`, `resource_id`, `details`,
+`created_at`, `prev_hash` and `row_hash`. Authenticated requests use the username. Explicit loopback
 development and background work may use `local`. There is no audit deletion
 endpoint (append-only by design).
 
@@ -1060,6 +1066,16 @@ the entries and `format=csv` exports them as CSV — same conventions as
 curl -sS -H 'Authorization: Bearer <token>' \
   "$BASE_URL/api/audit?from=2026-06-01&to=2026-06-30&format=csv"
 ```
+
+`GET /api/audit/verify` requires `audit.read` (admin or auditor) and checks the complete log
+in ascending ID order. It returns HTTP 200 with `{ok, count, head_id, head_hash, first_bad_id}`.
+`count` counts the stored rows and the head fields describe the latest stored row, even if
+`ok` is false. Both head fields are null for an empty log. `head_hash` is also null if
+the stored hash is unreadable as text. `first_bad_id` is null for a valid chain. After a
+middle deletion it identifies the first surviving row with a broken link.
+
+The existing CSV format is unsigned. For canonical encoding, the signed JSON export and
+the limits of checking the local chain, see [Audit chain](../concepts-en.md#16-audit-chain).
 
 `GET /api/metrics` returns aggregate operational counters for dashboards and
 Fleet scraping — counts by state for workers/jobs/workflow runs, definition/
@@ -1265,6 +1281,8 @@ event to the URL this workflow would really use, right now, and answers
 Atlas's own words. It writes no delivery row — the ledger stays an answer to
 "did a real reminder go out" — and the body carries `test: true` so a receiver
 can decline to page anyone. An unconfigured webhook URL is the only 400; every other failure — including a missing `ATLAS_SECRET_KEY` and an off-allowlist host — is a 200 with `ok: false` carrying the reason.
+Each reported probe outcome writes one `workflow.approval_webhook_tested` audit row with
+the caller and the boolean `details.ok`.
 
 A runnable reference receiver — signature verification, deduplication, and routing, in
 stdlib Python — ships at `poc/approval_reminder_receiver.py`. Start there rather than from
@@ -1310,7 +1328,7 @@ with an example — lives under `webhooks:` in [openapi.yaml](openapi.yaml).
 
 ## 15. OpenAPI 3.1
 
-[openapi.yaml](openapi.yaml) defines 63 paths and 83 operations, including
+[openapi.yaml](openapi.yaml) defines 64 paths and 84 operations, including
 security schemes, parameters, request bodies, response wrappers, and schema
 references. It can drive Swagger UI, Redoc, code generation, or contract tests.
 

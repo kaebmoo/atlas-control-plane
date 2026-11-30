@@ -17,7 +17,7 @@ def _password() -> str:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Manage Atlas users and API tokens")
+    parser = argparse.ArgumentParser(description="Manage Atlas users, API tokens and local records")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     create_admin = subparsers.add_parser("create-admin", help="create an administrator and one-time API token")
@@ -36,6 +36,7 @@ def main(argv: list[str] | None = None) -> None:
     revoke_token.add_argument("token_id")
 
     subparsers.add_parser("list-users", help="list users")
+    subparsers.add_parser("audit-verify", help="verify the local audit chain")
 
     purge = subparsers.add_parser(
         "purge-artifacts",
@@ -47,7 +48,16 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     config = Config.from_env()
+    if args.command == "audit-verify" and not config.db_path.is_file():
+        raise SystemExit("Atlas database file does not exist")
     db = Database(config.db_path, secret_key=config.secret_key)
+
+    if args.command == "audit-verify":
+        result = db.verify_audit_chain()
+        print(json.dumps(result, ensure_ascii=True, indent=2))
+        if not result["ok"]:
+            raise SystemExit(1)
+        return
 
     if args.command == "create-admin":
         with db.as_actor("atlas-admin-cli"):

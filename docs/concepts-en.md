@@ -27,6 +27,7 @@ literals the API accepts and the engine checks — all taken from the source cod
 13. [Human gates & approvals](#13-human-gates--approvals)
 14. [Usage metering](#14-usage-metering)
 15. [Fleet, packs, BYOK & health](#15-fleet-packs-byok--health)
+16. [Audit chain](#16-audit-chain)
 
 ---
 
@@ -597,3 +598,33 @@ this section is the one-paragraph definition.
   [Managed Inference Gateway](specs/managed-inference.md) readiness note.
 - **Health (`/healthz`)** — an unauthenticated liveness endpoint returning status +
   version; Fleet polls it to provision and track instances.
+
+## 16. Audit chain
+
+Atlas links audit rows in ascending `id` order and computes each hash in the transaction
+that inserts the row. Migration backfills hashes for existing rows in the same order.
+
+`row_hash` is the lowercase hexadecimal SHA-256 digest of the ASCII `prev_hash` followed
+by the UTF-8 bytes of a compact JSON array with fields in this order:
+`[id, action, actor, resource_type, resource_id, details, created_at]`.
+Use Python's `json.dumps(fields, ensure_ascii=True, separators=(",", ":"))` encoding.
+Encode the integer ID as a decimal string and every other field as its stored string
+(SQL NULL becomes JSON `null`, distinct from `""`). The `details` element contains the
+original stored TEXT with all its whitespace and escaping. The first `prev_hash` is 64
+ASCII zeroes.
+
+`GET /api/audit/verify` and `python3 -m atlas.admin audit-verify` check local consistency and
+report the current head. The admin command exits nonzero on a broken chain. A signed export
+contains the entire verified chain in ID order, the stored `details` strings, and the head
+ID and hash from that same snapshot. Set `ATLAS_SECRET_KEY` in the environment to sign and
+verify the export with HMAC-SHA256:
+
+```bash
+python3 -m atlas.usage audit-export audit.json
+python3 -m atlas.usage audit-verify audit.json
+```
+
+The chain itself is unkeyed. Comparing against a previously recorded head at its original
+ID detects modification, deletion or reordering of any covered row. Verification cannot
+detect truncation or rewriting of a tail that was never anchored. Off-box head recording
+is a follow-up. [Threat model](specs/threat-model.md#audit-chain-integrity)

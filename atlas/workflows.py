@@ -674,7 +674,10 @@ class WorkflowRunner:
                 return run
             if run["state"] != "running":
                 raise ValueError(f"workflow run {run_id} cannot be paused from {run['state']}")
-            self.db.update_workflow_run(run_id, state="paused")
+            if not self.db.finalize_workflow_run(
+                run_id, "paused", allowed_from=("running",), audit_action="workflow_run.paused",
+            ):
+                return self.db.get_workflow_run(run_id) or run
             self.db.append_workflow_event(run_id, "run_paused")
         return self.db.get_workflow_run(run_id) or run
 
@@ -707,7 +710,11 @@ class WorkflowRunner:
             if run["state"] != "paused":
                 raise ValueError(f"workflow run {run_id} cannot be resumed from {run['state']}")
             graph, policy = self._run_graph_policy(run)
-            self.db.update_workflow_run(run_id, state="running", error=None, finished_at=None)
+            if not self.db.finalize_workflow_run(
+                run_id, "running", allowed_from=("paused",), audit_action="workflow_run.resumed",
+                error=None, finished_at=None,
+            ):
+                return self.db.get_workflow_run(run_id) or run
             self.db.append_workflow_event(run_id, "run_resumed")
             active = self._threads.get(run_id)
             if not active or not active.is_alive():
@@ -814,11 +821,12 @@ class WorkflowRunner:
                 raise ValueError(f"Unknown workflow_run_id: {run_id}")
             if run["state"] in {"succeeded", "failed", "cancelled"}:
                 return run
-            if not self.db.finalize_workflow_run(run_id, "cancelled", current_nodes=[], finished_at=now_iso()):
+            if not self.db.finalize_workflow_run(
+                run_id, "cancelled", audit_action="workflow_run.cancelled", current_nodes=[], finished_at=now_iso(),
+            ):
                 # The runner thread finished the run between our read and this write — respect
                 # its terminal state instead of clobbering it.
                 return self.db.get_workflow_run(run_id) or run
-            self.db.cancel_pending_approvals(run_id)
             self.db.append_workflow_event(run_id, "run_cancelled")
             self.db.append_workflow_event(run_id, "run_finished", {"state": "cancelled"})
         for node in self.db.list_workflow_nodes(run_id):

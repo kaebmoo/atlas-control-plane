@@ -5,7 +5,10 @@
 > แล้ววาง **reverse proxy** (nginx/Caddy) ไว้หน้าเพื่อทำ TLS, gzip และจำกัดขนาด
 > request. ใช้ `docs/ops/atlas.service` เป็นตัวอย่าง systemd unit. ค่า default
 > ปลอดภัยอยู่แล้ว: ต้องมี token (ไม่มี bypass) เว้นแต่จะตั้ง `ATLAS_LOOPBACK_NO_AUTH=true`
-> สำหรับ dev บนเครื่อง local เท่านั้น.
+> สำหรับ dev บนเครื่อง local เท่านั้น. การลบแถวภายใน audit chain ด้วยตนเองจะทำให้
+> ตรวจสอบ chain ไม่ผ่านและส่งออกแบบลงลายเซ็นไม่ได้ รุ่นนี้ไม่รองรับการลบแถวตาม
+> นโยบายเก็บรักษา ให้ใช้ [การส่งออก audit แบบลงลายเซ็น](../concepts-th.md#16-audit-chain)
+> เพื่อจัดเก็บสำเนา.
 
 Atlas core is Python standard library only — no app server, no build step. In
 production it runs as a long-lived process behind a reverse proxy that terminates
@@ -282,9 +285,11 @@ Atlas never deletes data on its own. Retention is operator-driven:
   audited as `artifact.purge`. Schedule from cron alongside the backup job.
 - **Backups**: prune with `find ... -mtime +N -delete` in the backup cron
   (see [backup-restore.md](backup-restore.md)).
-- **Audit log / usage ledger**: append-only by design; export with
-  `GET /api/audit?format=csv` / `GET /api/usage?format=csv` before any manual
-  archive decision.
+- **Audit log**: manually deleting rows from within the chain breaks verification
+  and blocks signed audit export. This release does not support pruning or
+  retention policies for audit rows. For archiving, use the
+  [signed audit export](../concepts-en.md#16-audit-chain).
+- **Usage ledger**: export with `GET /api/usage?format=csv` for archiving.
 - Artifacts may carry a `classification` tag
   (`public`/`internal`/`confidential`/`secret`, validated on create) so purge
   and hand-off policy can key off data classification.

@@ -852,7 +852,9 @@ class AtlasHandler(BaseHTTPRequestHandler):
                     "no approval webhook is configured; set policy.approval_webhook_url on this "
                     "workflow or ATLAS_APPROVAL_WEBHOOK_URL on the server"
                 )
-            self._json({"test": runtime.outbound.test_approval_webhook(str(url))})
+            result = runtime.outbound.test_approval_webhook(str(url))
+            runtime.db.audit("workflow.approval_webhook_tested", "workflow_definition", workflow["id"], {"ok": result["ok"]})
+            self._json({"test": result})
             return
 
         if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "explain" and method == "POST":
@@ -1114,6 +1116,10 @@ class AtlasHandler(BaseHTTPRequestHandler):
                     raise FileNotFoundError()
                 self._json({"deleted": True})
                 return
+
+        if parts == ["api", "audit", "verify"] and method == "GET":
+            self._json(runtime.db.verify_audit_chain())
+            return
 
         if parts == ["api", "audit"] and method == "GET":
             limit = _parse_limit(query)
@@ -1579,7 +1585,7 @@ class AtlasHandler(BaseHTTPRequestHandler):
 def _required_permission(method: str, parts: list[str]) -> str:
     if parts[:2] in (["api", "users"], ["api", "tokens"]):
         return "admin"
-    if parts == ["api", "audit"]:
+    if parts[:2] == ["api", "audit"]:
         return "audit.read"
     if parts == ["api", "usage"]:
         return "audit.read"

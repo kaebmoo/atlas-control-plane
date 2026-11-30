@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Tamper-evident audit log** (plan stage G2): every audit row is hash-chained
+  (`prev_hash` / `row_hash`, SHA-256, unkeyed) inside the writer's own transaction;
+  migration 018 backfills existing rows. New `GET /api/audit/verify` (admin/auditor),
+  `python3 -m atlas.admin audit-verify`, and a signed audit export with offline verify
+  (`python3 -m atlas.usage audit-export` / `audit-verify`). Audit rows returned by
+  `GET /api/audit` gain `prev_hash` and `row_hash` (additive). Limit: a consistent
+  rewrite of the whole chain, or of a tail no recorded head covers, is only detectable
+  by comparing with a head recorded earlier outside the database.
+- **Run control and webhook tests are now audited**: `POST /api/workflow-runs/{id}/pause`,
+  `/resume` and `/cancel` and `POST /api/workflows/{id}/test-approval-webhook` each write
+  an audit row with the acting identity (`workflow_run.paused` / `.resumed` /
+  `.cancelled`, `workflow.approval_webhook_tested`); a cancel records the approvals it
+  cancelled. Pause and resume are now atomic check-and-set transitions.
 - **Status and positioning docs** (`docs/status-en.md`, `docs/status-th.md`, plan stage
   S1): what Atlas is (a process control plane; the workflow is the unit of control),
   what is shipped — each capability cited to its guarantee-matrix id — what is not

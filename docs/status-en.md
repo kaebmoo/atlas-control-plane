@@ -32,9 +32,16 @@ explicitly names the worker as the enforcer.
   administration. Admins and operators can decide pending gates. Legacy token access and the explicitly
   enabled loopback bypass authenticate as admin.
 - **Audit attribution (GM-07).** Under the authenticated request's actor context, checked audit records
-  carry the acting user. Examples include workflow-run creation, approval decisions, and authorization to
-  retry during recovery. The application programming interface (API) exposes no audit-row edit or delete
-  operation. Coverage and attribution limits are listed below.
+  carry the acting user. This includes run creation, pause, ordinary resume, cancel with the IDs of the
+  approvals cancelled, approval decisions, recovery-retry authorization, and approval-webhook probe
+  outcomes. The application programming interface (API) exposes no audit-row edit or delete operation.
+  Coverage and attribution limits are listed below.
+- **Tamper-evident audit (GM-08).** Atlas detects changes that leave the audit chain internally
+  inconsistent. A consistent rewrite passes local verification because the chain is unkeyed.
+  To detect such a rewrite, the operator compares the hash at the original head ID with a head
+  recorded earlier outside the database. `GET /api/audit/verify` and the signed audit export
+  provide the head. Truncation or consistent rewriting of a tail that no recorded head covers
+  is undetectable. Audit CSV is unsigned.
 - **File handoff (GM-10).** With file handoff enabled, Atlas requires the worker's acknowledgment to
   match the declared set, sizes, and SHA-256 hashes before dispatching downstream work. This checks the
   acknowledgment, which a dishonest worker can falsify. Files already written on the worker are not
@@ -70,11 +77,8 @@ explicitly names the worker as the enforcer.
 
 ## 3. What is not guaranteed
 
-- **Complete audit coverage (GM-07).** Run pause, plain resume, and cancel, including cancellation of
-  pending approvals, write workflow events without an actor and no audit row. Recovery-retry
-  authorization on resume is audited. The `test-approval-webhook` API sends a signed probe with neither
-  an audit row nor a delivery row.
-  - Other unaudited effects include probes and data refreshes on worker polls with unchanged status and
+- **Complete audit coverage (GM-07).**
+  - Unaudited effects include probes and data refreshes on worker polls with unchanged status and
     error (which can also re-encrypt a legacy token), timestamp updates for unchanged sync mode, and the
     probes when enabling sync mode. Atlas also writes no audit row for ignored trigger fires with a
     disabled trigger or a duplicate deduplication key, for a failed delivery retry that stays pending, or
@@ -86,10 +90,6 @@ explicitly names the worker as the enforcer.
     Worker callback rejection auditing is throttled, and unknown job IDs produce no audit row.
     Command-line BYOK injection and artifact purge are outside this API coverage. Atlas provides neither
     independent identity attestation nor a guarantee that every action and its audit write are atomic.
-- **Tamper-evident audit (GM-08).** Someone with database-file access can change, delete, or reorder rows
-  undetected. Audit CSV is unsigned. Restrict database-file access to trusted operators. Tamper evidence
-  and the run-control and `test-approval-webhook` audit gaps above are planned under stage G2 of the
-  [governance proof plan](plans/governance-proof-plan.md).
 - **Signing every usage export and pack (GM-09).** Ordinary JSON and CSV usage exports are unsigned.
   Exported or bundled packs can be unsigned, and Atlas accepts unsigned imports by default. Use the
   signed formats (GM-25) and set `ATLAS_REQUIRE_SIGNED_PACKS=true` to reject unsigned pack imports.
@@ -186,8 +186,9 @@ the robot's brain. [OpenBot robotics project](https://www.openbot.org), accessed
   declared conditions, fixed fan-out, and `all`, `any`, or `quorum` joins. Determinism describes the
   control-plane rules, with worker outputs supplied as inputs to those rules. Evidence covers human
   gates, configured caps, definition status, and explicit authorization of recovery retries (GM-01,
-  GM-02, GM-03, GM-05, GM-28). Audit attribution is scoped (GM-07), and the log has no tamper evidence
-  (GM-08). [Workflow concepts](concepts-en.md) · [Versioning and run
+  GM-02, GM-03, GM-05, GM-28). Audit attribution is scoped (GM-07). Atlas checks chain consistency,
+  and operators can compare against an externally recorded head to detect consistent rewrites
+  of covered rows (GM-08). [Workflow concepts](concepts-en.md) · [Versioning and run
   snapshots](adr/0002-workflow-interface-contract.md)
 - **Sovereign operation.** The core uses only the Python standard library and local SQLite. It can run on
   a closed network without a licence key, licence server or internet dependency for the core. Atlas
