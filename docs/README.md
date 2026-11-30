@@ -38,6 +38,10 @@
 
 - [Changelog](../CHANGELOG.md) — notable changes by release, following Keep a
   Changelog and Semantic Versioning
+- [Atlas Status (English)](status-en.md) — shipped capabilities, guarantee limits,
+  and product positioning
+- [สถานะ Atlas (ไทย)](status-th.md) — ความสามารถที่ใช้งานได้ ขอบเขตการรับประกัน
+  และตำแหน่งของผลิตภัณฑ์
 - [Concepts & Reference (EN)](concepts-en.md) · [นิยามและอ้างอิง (ไทย)](concepts-th.md)
   — นิยามทุกตัวที่ระบบใช้จริง: node type, join mode, condition, artifact kind, policy,
   trigger, state ฯลฯ
@@ -233,6 +237,8 @@ docs/
 │   └── thclaws-capabilities-contract-idea.md
 ├── concepts-en.md
 ├── concepts-th.md
+├── status-en.md
+├── status-th.md
 ├── architecture.md
 ├── workflow-patterns.md
 ├── thclaws-capability-matrix.md

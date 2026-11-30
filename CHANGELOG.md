@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Status and positioning docs** (`docs/status-en.md`, `docs/status-th.md`, plan stage
+  S1): what Atlas is (a process control plane; the workflow is the unit of control),
+  what is shipped — each capability cited to its guarantee-matrix id — what is not
+  guaranteed, components and repositories (flow-designer is the product GUI, the
+  embedded console is the minimal ops fallback, atlas-control-web retired 2026-11-30),
+  and a dated layer comparison. `scripts/check_docs.py` now enforces EN/TH heading,
+  section-number and guarantee-id parity for the pair, and that every matrix row is
+  cited. Docs only.
 - **Governance guarantee matrix** (`docs/specs/guarantee-matrix.md`, plan stage E1):
   every governance claim has an id (`GM-01`…`GM-28`), one level (`enforced-atlas`,
   `enforced-worker`, `declared`, `not-guaranteed`), its mechanism, the hermetic check

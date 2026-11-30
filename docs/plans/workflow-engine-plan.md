@@ -1,5 +1,7 @@
 # Atlas Workflow Engine Plan
 
+> Superseded for current status by [docs/status-en.md](../status-en.md) / [status-th.md](../status-th.md).
+
 This plan upgrades Atlas from single-step handoff into a real workflow engine
 for multi-worker agent organizations.
 

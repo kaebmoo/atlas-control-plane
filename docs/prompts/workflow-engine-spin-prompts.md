@@ -1,5 +1,7 @@
 # Workflow Engine Coding Spin Prompts
 
+> ใช้ [docs/status-en.md](../status-en.md) / [status-th.md](../status-th.md) แทนสำหรับสถานะปัจจุบันของ Atlas
+
 ใช้ไฟล์นี้เป็นชุด prompt สำหรับเปิด new chat แล้วสั่ง coding ต่อทีละ spin.
 
 > Historical: spins ชุดนี้ถูกทำครบและถูกแทนที่ด้วย milestone checklist ใน

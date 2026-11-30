@@ -21,6 +21,9 @@ together into practical multi-agent workflows.
 
 ## Current Status
 
+See [Atlas status (English)](docs/status-en.md) and [Atlas status (Thai)](docs/status-th.md)
+for shipped capabilities, guarantee limits, and the roles of the product GUI and embedded console.
+
 Atlas currently supports:
 
 - Per-instance users, admin/operator/viewer/auditor RBAC, per-user API tokens,

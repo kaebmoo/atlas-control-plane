@@ -308,6 +308,16 @@ Implement:
   §6.3 does (an un-anchored tail can be rewritten). Matrix: GM-08 → enforced-atlas with
   that limit.
 
+- Also in G2 (owner decision 2026-11-30, plan §8): close the audit gap found in E1.
+  WorkflowRunner.pause_run, cancel_run and a plain resume_run (atlas/workflows.py) and
+  POST /api/workflows/{id}/test-approval-webhook write no audit row today. Each must write
+  one, through the new chained helper, with the acting identity; a run cancel also records
+  the approvals it cancels. Additive only. Update GM-07 (Claim + Limits) and the status
+  docs in the same commit, and assert it in check_audit_chain.py.
+- Note: scripts/check_docs.py requires every guarantee-matrix row to be cited in both
+  files docs/status-en.md and docs/status-th.md, with identical EN and TH citation
+  sequences — a new or renumbered GM row updates both status files in the same commit.
+
 NOT in G2: recording heads off-box (Fleet), keyed chains, pruning or retention.
 
 New check scripts/check_audit_chain.py (append to gate): fresh DB verifies; a legacy DB
@@ -315,9 +325,10 @@ built WITHOUT the hash columns migrates and verifies; UPDATE of one row's detail
 DELETE of a middle row, and swapping two rows are each reported at the right id;
 concurrent writers (threads) leave a valid chain; the job-terminal path is chained; the
 signed export verifies and a tampered export fails; viewer is refused on
-/api/audit/verify.
+/api/audit/verify; run pause / plain resume / cancel (incl. the approvals a cancel
+cancels) and test-approval-webhook each leave a chained audit row carrying the caller.
 Mutations: skip chaining in one writer → red; make verify ignore prev_hash → red; drop
-the permission widening → red.
+the permission widening → red; drop the audit write from cancel_run → red.
 ```
 
 ---
