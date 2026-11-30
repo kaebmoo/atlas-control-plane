@@ -1,0 +1,576 @@
+# Governance Proof — Spin Prompts (S0 → E1 → S1 → G2 → ADR → G1 → G4 → E2 → U0 → U1 → U2 → U3 → W)
+
+Ready-to-run prompts that drive a coding agent (Claude Code) through
+[../plans/governance-proof-plan.md](../plans/governance-proof-plan.md). The plan file is
+the source of truth; these prompts only scope, sequence, and set the stop conditions.
+
+> Run **Shared Preamble + one stage block** per session — or paste one of the
+> [kickoff prompts](#kickoff-prompts-paste-ready) below, which make the agent load both
+> from this file by itself.
+> - `S0`, `E1`, `S1`, `G2`, `ADR`, `G1`, `G4`, `E2`, `U3`, `W` run in **atlas-control-plane**;
+>   `U0`, `U1`, `U2` run in **flow-designer**.
+> - `G1`, `G4` (and the parked `G3`) are **ADR-gated**: they must not start until the
+>   owner has set the ADR to `Status: Accepted`.
+> - The live half of `E2` spends real model money and needs the operator's machine.
+> - `G3` and `U5` are parked at the bottom; do not run them without the stated go-ahead.
+
+---
+
+## Kickoff prompts (paste-ready)
+
+Each prompt below is all the operator has to paste. It makes the agent read this file and
+apply the Shared Preamble itself, so the preamble never has to be pasted by hand.
+
+### K1 — first session: land the docs (S0)
+
+```text
+Repo: /Users/seal/Documents/GitHub/atlas-control-plane
+
+Read first, in this order:
+1. AGENTS.md
+2. docs/plans/governance-proof-plan.md
+3. docs/prompts/governance-proof-spin-prompts.md
+
+Files 2 and 3 are new and untracked. Treat the "Shared Preamble" in file 3 as binding
+for this session (house rules, per-stage loop, hard stops).
+
+Execute stage S0 exactly as its block in file 3 says. Stage only the three paths it
+names — never `git add -A`. Commit on the branch it names. Do not push.
+
+Report back in Thai: what changed, the check_docs result, and the commit.
+```
+
+### K2 — any Atlas stage (replace `<STAGE>` with E1, S1, G2, ADR, G1, G4, E2, U3 or W)
+
+```text
+Repo: /Users/seal/Documents/GitHub/atlas-control-plane
+
+Read first, in this order:
+1. AGENTS.md
+2. docs/plans/governance-proof-plan.md
+3. docs/prompts/governance-proof-spin-prompts.md
+
+Treat the "Shared Preamble" in file 3 as binding for this session.
+
+Execute stage <STAGE>. Its row in plan §5 is the Definition of Done; its block in file 3
+is the scope. Follow the per-stage loop in order, including the mutation tests and the
+independent review. One stage only — stop when it is committed.
+
+Branching: start from main. If the plan docs or an earlier stage are not merged into
+main yet, branch from the branch that has them and say so in the report.
+
+Do not push and do not open a PR. If a hard stop applies, stop and ask me.
+Write code, commits and docs in the repo's language; report back in Thai.
+```
+
+### K3 — any flow-designer stage (replace `<STAGE>` with U0, U1 or U2)
+
+```text
+Repo: /Users/seal/Documents/GitHub/flow-designer
+
+Read first, in this order:
+1. CLAUDE.md and AGENTS.md of this repo (binding)
+2. ../atlas-control-plane/docs/plans/governance-proof-plan.md
+3. ../atlas-control-plane/docs/prompts/governance-proof-spin-prompts.md
+
+Treat the "Shared Preamble" in file 3 as binding for this session, together with this
+repo's own rules.
+
+Execute stage <STAGE>. Its row in plan §5 is the Definition of Done; its block in file 3
+is the scope. One stage only. Stop at the phase gate for my confirmation, as CLAUDE.md
+requires.
+
+Do not push and do not open a PR. Never rewrite pushed history. If a hard stop applies,
+stop and ask me. Report back in Thai.
+```
+
+Notes for the operator:
+- Before `G1` or `G4`, set the matching ADR to `Status: Accepted` (or tell the agent it is
+  accepted and give your answers to its open questions) — otherwise the agent stops.
+- To let the agent publish its work, replace the "Do not push…" line with
+  `After the commit, push the branch and open a PR against main.`
+
+---
+
+## Shared Preamble (paste first, every session)
+
+```text
+Repos (all under /Users/seal/Documents/GitHub):
+  Atlas          atlas-control-plane   — the plan and most stages
+  flow-designer  flow-designer         — the product GUI (U stages)
+  thClaws        thClaws               — worker runtime; READ-ONLY reference, never edit
+  agent-builder  agent-builder         — package factory; READ-ONLY reference, never edit
+Retired:         _archive/atlas-control-web — READ-ONLY reference for U0 only; never edit,
+                 never revive, never copy code out of it without the owner asking.
+
+Atlas needs Python 3.11+ (datetime.UTC) and node. flow-designer uses bun + vite +
+vitest + playwright. Start every stage from a clean, up-to-date `main` with that repo's
+gate passing, on a NEW branch named for the stage (e.g. feat/g2-audit-chain).
+
+Read FIRST, before editing, in this order:
+- atlas-control-plane/AGENTS.md                              (invariants + workflow)
+- atlas-control-plane/docs/plans/governance-proof-plan.md    (THE plan: your stage's row
+  in §5 is the DoD, §6 holds the design defaults, §7 is the execution contract)
+- The ADR for your stage, if it has one (docs/adr/0003…0005). If its status is not
+  "Accepted", STOP.
+- The files named in your stage block. Line anchors are for Atlas tree 375ac85 and
+  flow-designer tree 7ab7856 — grep by name if they have drifted.
+- scripts/gate.sh, and one existing check as a template: scripts/check_usage.py for
+  API + DB behavior, scripts/check_workflows.py for engine behavior.
+- For U stages also: flow-designer/CLAUDE.md, AGENTS.md, docs/CHECKLIST.md,
+  docs/BACKEND_INTEGRATION.md, docs/ATLAS_LIMITATIONS.md.
+
+House rules (binding — the gate and the review will catch violations):
+- Atlas core is Python stdlib ONLY. The embedded dashboard has no framework or build
+  step; this plan adds NO UI to the embedded console. Preserve its gate-marker substrings.
+- All /api/* changes are ADDITIVE: never change an existing path or response shape.
+- No tenant_id in atlas/ core. Never log, store or return tokens or model keys.
+- Schema changes: append a NEW numbered step to MIGRATIONS (atlas/db.py:783). Never edit
+  a shipped step. Every step is idempotent and a legacy DB must migrate forward.
+- Every non-trivial behavior gets ONE hermetic check (own temp DB, ephemeral port, mock
+  worker) appended to scripts/gate.sh — both the py_compile list and the run list — and it
+  is MUTATION-TESTED: break the code, prove the gate goes red, restore.
+- Docs move with code, in the same commit: any /api/* change updates
+  docs/specs/openapi.yaml + api-reference-en.md + api-reference-th.md (EN + TH parity,
+  never English only); the matching row in docs/specs/guarantee-matrix.md; the threat
+  model for any new trust boundary; docs/README.md (list + ASCII tree) for any new doc.
+- flow-designer: Atlas is the only authorization authority; server functions call typed,
+  fixed Atlas operations; client code never imports *.server.ts; never hand-edit
+  src/routeTree.gen.ts (and if you regenerate it, keep the trailing
+  `declare module '@tanstack/react-start'` block); do not commit a reinstalled bun.lock;
+  never rewrite pushed history (the repo is connected to Lovable).
+- This repository is PUBLIC. No pilot details, customer names, internal figures or
+  commercial terms.
+- Evidence is never invented: a live result is recorded only from a real run.
+
+Per-stage loop (run in exactly this order; never skip a step):
+1. Implement the stage to its DoD in plan §5 — nothing more.
+2. Mutation-test every new check: break the code → the check MUST fail → restore → it
+   MUST pass. Record the mutation used.
+3. ./scripts/gate.sh        (fix until green; do not proceed while red)
+4. ./scripts/lint.sh        (fix until clean)
+   flow-designer stages instead run: bun run lint && bun run typecheck && bun run test &&
+   bun run test:contract && bun run scan:bundle && bun run build   (+ bun run test:e2e
+   when the stage adds a route or a mutation)
+5. INDEPENDENT review of the uncommitted diff by a fresh reviewer context (a new
+   code-review subagent or the /code-review skill — never the context that wrote the
+   code). Rubric: "Review this diff against AGENTS.md and
+   docs/plans/governance-proof-plan.md. Trace the stage end to end through the real
+   execution path. Treat plan noncompliance, authorization or audit regressions,
+   state-machine races, API compatibility breaks, missing hermetic checks, missing
+   mutation tests and EN/TH documentation drift as findings. Report only actionable
+   findings ordered by severity with file:line and evidence."
+6. Fix every actionable finding. If a finding is invalid, record WHY with file:line
+   evidence in the commit message. Re-run steps 3–4. Repeat 5–6 until a pass is clean.
+7. Tick the stage's box in plan §5, add one close-out row to PROGRESS.md and an entry
+   under "Unreleased" in CHANGELOG.md.
+8. Commit on the stage branch — one commit per stage; the message lists the mutation
+   tests and the review verdict. Stage only the files this stage created or changed
+   (never `git add -A`: the tree holds unrelated untracked files). Do NOT push. Do NOT
+   open a PR. The owner does both.
+9. Print: what changed, files touched, gate + lint result, the new check, docs updated,
+   and anything left as readiness-with-reason.
+
+Hard stops (pause and ask the owner — do not improvise):
+- an existing /api/* path or response shape would have to change;
+- a runtime dependency looks unavoidable;
+- an ADR-gated stage whose ADR is not "Accepted", or a design default in plan §6 that
+  conflicts with what you find in the code;
+- a real enforcement bug found while proving a guarantee (report it; fixing it is a
+  separate, owner-approved change);
+- anything listed as "NOT in scope" in plan §3 or "Not in G1 / not in G2" in §6;
+- the gate cannot run, or a live step needs the operator's machine or credentials.
+Never weaken a check, relax an existing assertion, or suppress an error to get to green.
+```
+
+---
+
+## Stage S0 — Land the plan docs (Atlas) [only if not already committed]
+
+```text
+Branch: docs/governance-proof-plan
+The tree contains two new untracked docs:
+  docs/plans/governance-proof-plan.md
+  docs/prompts/governance-proof-spin-prompts.md
+Add index entries for BOTH in docs/README.md, matching the style and placement of the
+existing "AI Draft Contract Hardening Plan" / "… — Spin Prompts" entries, including the
+ASCII tree block that lists plans/ and prompts/.
+Then stage EXACTLY these three paths — the working tree holds unrelated untracked files
+(.claude/, docs/articles/), so never `git add -A` or `git add .`:
+  git add docs/README.md docs/plans/governance-proof-plan.md \
+          docs/prompts/governance-proof-spin-prompts.md
+→ python3 scripts/check_docs.py (must be green; it resolves README links against
+`git ls-files`, which is why the docs are staged first) → commit, no push:
+  docs(plans): governance proof plan + spin prompts
+```
+
+---
+
+## Stage E1 — Guarantee matrix + permission-matrix check (Atlas)
+
+```text
+Apply the Shared Preamble. Execute E1 (plan §5 row E1, seed rows in §6.0).
+
+Read: PRODUCT.md, README.md, docs/concepts-en.md, docs/specs/threat-model.md,
+docs/thclaws-capability-matrix.md; atlas/app.py ROLE_PERMISSIONS @142 and
+_required_permission @1579; scripts/check_auth.py; every check script you cite.
+
+Deliver:
+1. docs/specs/guarantee-matrix.md — one table. Columns: Id (GM-xx) · Claim (plain
+   language) · Level (exactly one of enforced-atlas | enforced-worker | declared |
+   not-guaranteed) · Mechanism (file + symbol) · Proved by (script::function, or
+   "hermetic-only" / "—") · Limits. Resolve EVERY seed row in plan §6.0 against the code;
+   do not copy a level from the plan without tracing the execution path. Add rows you
+   discover; never delete a seed row — downgrade it with the reason instead.
+2. scripts/check_guarantees.py (hermetic) and its two lines in scripts/gate.sh:
+   a. parse the matrix; for every enforced-atlas row, fail if the cited script is not run
+      by scripts/gate.sh or the cited function does not exist in it;
+   b. a table-driven role × route test against a real hermetic server. Write the expected
+      allow/deny table BY HAND in the check — do not import ROLE_PERMISSIONS — and cover
+      at least: decide an approval, run a job, start a run, manage a workflow, read
+      audit, read usage, manage users, for each of admin / operator / viewer / auditor.
+      Today no check proves that viewer and auditor are refused on
+      POST /api/approvals/{id}/approve|reject|choose — this closes that.
+3. Index the new doc in docs/README.md.
+
+No behavior change in atlas/. If proving a row uncovers a real bug, STOP and report it.
+
+Mutations to prove the check bites: (1) point one enforced-atlas row at a function that
+does not exist → red; (2) make _required_permission return "read" for /api/approvals →
+red. Restore both.
+```
+
+---
+
+## Stage S1 — Status and positioning docs (Atlas, docs only)
+
+```text
+Apply the Shared Preamble. Execute S1 (plan §5 row S1). Needs E1 merged (GM ids).
+
+Deliver docs/status-en.md and docs/status-th.md with IDENTICAL heading structure:
+1. What Atlas is — a process control plane; the workflow is the unit of control. Say
+   plainly what it is not (an agent workspace or chat room).
+2. What is shipped — by capability, each line citing its GM-xx.
+3. What is not guaranteed — every not-guaranteed row, with the mitigation if one exists.
+4. Components and repositories — Atlas, flow-designer (THE product GUI), the embedded
+   ops console (minimal fallback), thClaws, agent-builder, fleet/, notify/; and one line
+   recording that atlas-control-web was retired on 2026-11-30 (repository archived).
+5. Where Atlas sits — a dated layer comparison. RE-VERIFY every external fact on the day
+   you write it against the project's own README and LICENSE, and cite URL + date. Plan
+   §1 is a lead, not a source. Note that two unrelated projects are both called
+   "OpenBot". If you cannot reach the web, write this section as "pending verification"
+   and say so — do not present unverified competitor facts.
+Then update PRODUCT.md (positioning paragraph), the README.md status line and
+docs/README.md. Grep the docs for text that still describes shipped engine features
+(human gates, fan-out/joins, loop guards, budget caps) as future work and add a
+"Superseded by docs/status-en.md / status-th.md" banner to each such doc.
+
+Thai document: formal register, technical terms kept in English, uncommon
+abbreviations expanded on first use.
+
+Extend scripts/check_docs.py: (a) the status pair has the same heading levels in the
+same order; (b) every GM-xx cited in either file exists in the matrix.
+Mutations: drop a heading from the Thai file → red; cite GM-99 → red. Restore.
+```
+
+---
+
+## Stage G2 — Tamper-evident audit log (Atlas)
+
+```text
+Apply the Shared Preamble. Execute G2 (plan §5 row G2, design in §6.3).
+
+Anchors:
+- atlas/db.py: audit_log schema @488; _AUDIT_INSERT @861 (seven call sites); audit() @879;
+  list_audit @883; the in-transaction job-terminal insert @2952; MIGRATIONS @783.
+  Steps 014 (@667) and 016 (@732) insert audit rows directly — they are SHIPPED steps:
+  do not edit them; your new step runs after them and backfills.
+- atlas/app.py: GET /api/audit @1118; _required_permission @1579.
+- atlas/usage.py: audit_csv @127; create_signed_usage_export @140; _signature @196;
+  CLI subcommands @253. atlas/admin.py: CLI subcommands @23.
+
+Implement:
+- New migration step: audit_log gains prev_hash + row_hash; backfill existing rows in
+  id order so fresh and legacy databases end identical.
+- ONE helper that every writer uses, chaining inside the writer's own transaction under
+  the DB lock. Route all seven _AUDIT_INSERT call sites and the @2952 insert through it. Hash
+  the stored `details` TEXT byte-for-byte — do not re-serialize JSON.
+- Database.verify_audit_chain() → {ok, count, head_id, head_hash, first_bad_id}.
+- GET /api/audit/verify. CAREFUL: _required_permission matches `parts == ["api","audit"]`
+  exactly, so a sub-route would fall through to plain "read" and be visible to viewer.
+  Widen the rule so everything under /api/audit needs audit.read, and add the route to
+  the E1 permission table.
+- python3 -m atlas.admin audit-verify (exit non-zero on a broken chain).
+- Signed audit export + offline verify, same construction as the usage export, carrying
+  the head id + hash. Audit rows returned by the API gain the two hash fields (additive).
+- Docs: openapi + api-reference EN/TH, concepts EN/TH, docs/ops/backup-restore.md
+  (verify after a restore), docs/specs/threat-model.md — state the limit exactly as plan
+  §6.3 does (an un-anchored tail can be rewritten). Matrix: GM-08 → enforced-atlas with
+  that limit.
+
+NOT in G2: recording heads off-box (Fleet), keyed chains, pruning or retention.
+
+New check scripts/check_audit_chain.py (append to gate): fresh DB verifies; a legacy DB
+built WITHOUT the hash columns migrates and verifies; UPDATE of one row's details,
+DELETE of a middle row, and swapping two rows are each reported at the right id;
+concurrent writers (threads) leave a valid chain; the job-terminal path is chained; the
+signed export verifies and a tampered export fails; viewer is refused on
+/api/audit/verify.
+Mutations: skip chaining in one writer → red; make verify ignore prev_hash → red; drop
+the permission widening → red.
+```
+
+---
+
+## Stage ADR — Draft the three ADRs, then stop (Atlas, docs only)
+
+```text
+Apply the Shared Preamble. Execute the ADR row of plan §5.
+
+Write, with Status: Proposed —
+  docs/adr/0003-human-gate-approvers.md      from plan §6.1
+  docs/adr/0004-gate-required-workers.md     from plan §6.2
+  docs/adr/0005-sso-oidc.md                  from plan §6.4
+Follow the shape of docs/adr/0002-workflow-interface-contract.md. Each ADR states the
+decision, the forces, the alternatives rejected, the exact API and schema surface, the
+migration, the threat-model delta, and a numbered list of OPEN QUESTIONS for the owner
+(for 0003 at least: admin override — allow / forbid / require a reason; for 0005: the
+IdP facts listed in plan §6.4). Trace each default against the code first; where the
+code contradicts a default, say so in the ADR instead of silently changing the design.
+Index the three ADRs in docs/README.md, run check_docs, commit:
+  docs(adr): propose gate approvers, gate-required workers and SSO
+Then STOP and print the open questions. Write no code for G1, G4 or G3.
+```
+
+---
+
+## Stage G1 — Gate approvers (Atlas) [needs ADR 0003 = Accepted]
+
+```text
+Apply the Shared Preamble. Execute G1 per the ACCEPTED docs/adr/0003 (plan §5 row G1).
+
+Anchors:
+- atlas/workflows.py: validate_workflow_graph @208 (human_gate branch @242); the gate's
+  approval is created near @1223; approve_approval @831, choose_approval @864,
+  reject_approval @929, _pending_approval_context @949; _wait_for_human @1395.
+- atlas/db.py: ROLES @26; approvals schema @415; create_approval @1683; list_approvals
+  @1722; decide_approval @1745; choose_approval @1762; workflow_runs schema (no
+  created_by today).
+- atlas/app.py: ROLE_PERMISSIONS @142; approvals routes @1040–1059; identity is
+  self.auth_identity (set in _is_authorized @1550); the typed-error → status mapping at
+  @390 (WorkflowNotRunnable → 409) is the pattern for a new "not eligible" error;
+  _builder_context @2069. atlas/admin.py --role choices @29. atlas/packs.py import @123.
+- docs/specs/workflow-definition.schema.json $defs.humanGateNode (closed today).
+
+Notes that are easy to get wrong:
+- The three decision functions take no identity today. Pass the caller's identity in
+  explicitly — do not read it back from the audit ContextVar.
+- A refusal is 403 with a stable error body, not the generic ValueError → 400.
+- The loopback dev bypass and the legacy token authenticate as admin with id None:
+  decide deliberately how they relate to the eligible set, document it, and test it.
+- Snapshot eligibility onto the approval when it is created; never recompute it from the
+  current definition or current user roles at decision time.
+- A gate with no `approvers` must behave byte-for-byte as it does today — every existing
+  assertion in scripts/check_workflow_api.py stays untouched and green.
+- AI drafts: add the approvers shape to _builder_context so the builder does not guess.
+
+New check scripts/check_gate_approvers.py (append to gate) — the cases in the DoD row.
+Mutations: remove the eligibility test from ONE of approve / reject / choose at a time
+(three mutations, each must go red); recompute eligibility from the live definition →
+red; drop decided_by → red.
+NOT in G1: gate expiry, auto-decisions, notify routing by approver.
+```
+
+---
+
+## Stage G4 — Gate-required workers (Atlas) [needs ADR 0004 = Accepted; run after G1]
+
+```text
+Apply the Shared Preamble. Execute G4 per the ACCEPTED docs/adr/0004 (plan §5 row G4).
+
+Anchors:
+- atlas/db.py: the sync_mode precedent — _migration_009_worker_sync_mode @620,
+  set_worker_sync_mode @2461; upsert_worker @2372; update_worker_status @2430.
+- atlas/app.py: the sync-mode setter route @630 (admin-only, audited) is the template.
+- atlas/jobs.py: JobManager.submit @367 — routing at @416, the PRIVATE explicit_id
+  keyword at @371 is the pattern for a keyword that can never come from a request body;
+  the handoff child submit @1503.
+- atlas/router.py: Router.resolve @21, _rank_candidates @103.
+- atlas/workflows.py: _prepare_worker_node_payload @1832 (pins the worker); the block at
+  @1258 that runs budget and deadline checks BEFORE _push_files_to_worker;
+  _reserve_and_submit_job @1639 → job_service.submit @1657; validate_workflow_references
+  @425 (callers: app.py:1702, app.py:1922, packs.py:123); graph["start"]; _cycle_edges.
+
+Implement the rule once, at the choke point: submit() refuses a gate-required worker
+unless the engine vouches via the private keyword. The engine vouches only after
+checking, on the run's graph SNAPSHOT, that with every human_gate node removed the node
+is unreachable from graph.start AND is not on a cycle. Recovery and retry re-dispatch
+must re-verify — never reuse a stored "was vouched" flag.
+
+Every path must be covered: workflow worker and manager nodes; ad-hoc POST /api/jobs
+with an explicit worker_id; ad-hoc jobs routed by role or tags (the router must not
+quietly pick such a worker); job handoff into such a worker; interrupted-run retry.
+Refuse BEFORE any file push. Stable error code; the refusal is audited.
+
+New check scripts/check_gate_required.py (append to gate) — the cases in the DoD row;
+in every refusal case assert the mock worker received NO request.
+Mutations: accept the keyword from the request body → red; drop the cycle half of the
+guard → red; move the check after the push → red; let handoff bypass → red.
+```
+
+---
+
+## Stage E2 — Proof harness and first evidence run (Atlas + operator machine)
+
+```text
+Apply the Shared Preamble. Execute E2 (plan §5 row E2).
+
+Templates: poc/permit_web (mock_worker.py, setup.py), scripts/check_permit_poc.py.
+Read agent-builder/docs/export.md and docs/deploy-runbook.md for how a read-only package
+and the T2 publisher package are exported and registered. agent-builder is read-only.
+
+Build poc/governance_proof/ (README.md, setup.py, run.py):
+- One scenario per enforced-* matrix row that can be shown end to end; each scenario
+  names its GM-xx. Minimum set: the gate holds until a decision and across an Atlas
+  restart; a reject fails the run; a cap stops a run; a non-allow-listed worker is
+  refused; a role without approvals.decide is refused; the signed usage export verifies
+  and a tampered copy does not; plus, when present, the G2 chain, the G1 eligibility
+  rule and the G4 bypass refusals.
+- Tool allow-list (GM-15): Atlas cannot read a worker's tool list. Show it with (a) the
+  package's own audit evidence from agent-builder and (b) a job on the read-only worker
+  that asks for a shell command, asserting from the structured tool events Atlas already
+  stores that no shell tool ran. Label this row enforced-worker, never enforced-atlas.
+- --mock: in-repo mock worker, fully hermetic. Output is labelled MOCK and written only
+  to a temp dir.
+- --live: reads the Atlas URL/token and the two worker ids from environment variables;
+  writes docs/evidence/<UTC date>-atlas-<sha>-thclaws-<version>.md and .json. Redact:
+  ids, states, tool NAMES and hashes only — never tokens, prompts or model output.
+
+Add scripts/check_governance_proof.py (mock mode) to the gate, plus the assertion that
+every enforced-atlas row is covered by a scenario or marked hermetic-only.
+
+You cannot run --live yourself. Print the exact commands for the operator (worker
+start-up, registration, the run) and STOP. Do not create a file under docs/evidence/.
+Re-run this stage's --live step after every later G stage closes.
+```
+
+---
+
+## Stage U0 — Retirement and parity record (flow-designer, docs only)
+
+```text
+Apply the Shared Preamble. Work in flow-designer. Execute U0 (plan §5 row U0, plan §9).
+
+Read the retired console at /Users/seal/Documents/GitHub/_archive/atlas-control-web
+(src/app.tsx, src/lib/api.ts, ARCHITECTURE.md; `git log -2`). READ-ONLY.
+Write docs/ATLAS_CONTROL_WEB_RETIREMENT.md: when and why it was retired, where the
+archive lives, and a table of every capability it had against flow-designer —
+"present" (with the route/component), "absent" (with a disposition from plan §9), or
+"present, differs" (with what differs). Check each of the behaviors recorded in its
+last commit (role-gated reads, draft vs active runs, error surfacing, JSON input
+validation) against flow-designer's actual code and tests; file real gaps in
+docs/ATLAS_LIMITATIONS.md or as a flow-designer follow-up, as appropriate.
+Link the record from PRODUCT.md and docs/README.md. Do not change PRODUCT.md's
+"out of scope" list — that is the owner's decision (U5).
+Gate: bun run lint && bun run typecheck (docs only). Commit, no push.
+```
+
+---
+
+## Stage U1 — Approver inbox (flow-designer)
+
+```text
+Apply the Shared Preamble. Work in flow-designer. Execute U1 (plan §5 row U1).
+
+Anchors: src/lib/atlas-mutations.functions.ts listApprovalsFn @501 and decideApprovalFn
+@922; src/lib/atlas-api.server.ts (approvals list ~@828); src/components/atlas/page.tsx
+(shared primitives); src/components/atlas/run-live.tsx (existing decide UX);
+src/routes/_app/ (route conventions).
+
+First write docs/APPROVER_INBOX_PLAN.md in this repo's house style and add a section to
+docs/IMPLEMENTATION_PLAN.md and items to docs/CHECKLIST.md. Then build route /approvals
+to the DoD. Mobile first: design at 380 px and scale up. Reuse the existing server
+functions — do not add a generic Atlas proxy. Role data is for UX only; Atlas decides.
+If Atlas already has G1, request eligible=me and show decided_by; otherwise list all
+pending approvals and keep the code path ready behind the Atlas capability, not a guess.
+Stop at the phase gate for the owner's confirmation, as CLAUDE.md requires.
+Tests: unit + contract + one Playwright spec at a mobile viewport.
+```
+
+---
+
+## Stage U2 — Adopt G1 + G4 in the GUI (flow-designer) [needs G1 and G4 merged in Atlas]
+
+```text
+Apply the Shared Preamble. Work in flow-designer. Execute U2 (plan §5 row U2).
+
+Re-read atlas-control-plane docs/specs/api-reference-en.md and openapi.yaml at the new
+Atlas SHA; update docs/BACKEND_INTEGRATION.md ("verified against Atlas <sha>") first.
+Then, each as its own small commit:
+- gate inspector: edit approvers (users, roles, exclude requester) — this replaces the
+  current "no approver" notice; the deadline half of that limitation stays documented;
+- Users page: the approver role;
+- Fleet page: show gate_required, and let an admin set it (confirm dialog, audited by
+  Atlas);
+- editor: surface Atlas's validation error for an unguarded node next to the node.
+Update docs/ATLAS_LIMITATIONS.md (resolve the approver part of the P2 item only).
+Requalify the contract tests against the new Atlas SHA. Stop at the phase gate.
+```
+
+---
+
+## Stage U3 — One-command demo stack (Atlas + a flow-designer runbook)
+
+```text
+Apply the Shared Preamble. Execute U3 (plan §5 row U3).
+
+In Atlas: scripts/demo_stack.py — start Atlas on a temporary DB and loopback port with a
+scripted mock worker (reuse poc/permit_web/mock_worker.py's approach), import the bundled
+packs under atlas/packs/, create the users a demo needs, start one run and leave it
+parked at its human gate, print the URL and credentials, and shut down cleanly on
+Ctrl+C. This is the REAL product against a mock worker: no fabricated client-side data,
+nothing written outside the temp dir.
+New check scripts/check_demo_stack.py (append to gate): boots, seeds, /healthz ok, one
+run in waiting_for_human, clean shutdown, temp dir removed.
+In flow-designer (separate branch and commit): docs/runbooks/demo-stack.md — how to
+point the GUI at the stack.
+```
+
+---
+
+## Stage W — Wrap (Atlas)
+
+```text
+Apply the Shared Preamble. Execute W (plan §5 row W).
+
+Reconcile plan §5 ticks, PROGRESS.md and CHANGELOG.md "Unreleased" with what actually
+merged. Draft docs/RELEASE_NOTES_v0.3.0.md and -th.md in the style of the v0.2.0 notes;
+do NOT bump the version, tag or release — that is the owner's decision (L3). Run
+./scripts/gate.sh and ./scripts/lint.sh from a clean tree. Final report: each stage as
+done / readiness-with-reason / parked, the commits, and the current decision register
+(plan §8).
+```
+
+---
+
+## Parked — do not run without the stated go-ahead
+
+### G3 — SSO/OIDC [needs ADR 0005 = Accepted AND the IdP facts in plan §6.4]
+
+```text
+Apply the Shared Preamble. Implement exactly the design accepted in docs/adr/0005.
+Atlas side first, with scripts/check_sso.py (hermetic mock IdP; production must refuse
+a non-HTTPS issuer). Atlas stays the only authorization authority and stays
+stdlib-only; flow-designer adds the sign-in entry point as transport only. Update the
+threat model before the code review.
+```
+
+### U5 — Minimal ad-hoc test job in flow-designer [needs the owner's scope decision AND G4]
+
+```text
+Apply the Shared Preamble. Work in flow-designer. Only after the owner has confirmed
+that ad-hoc job composition is back in scope: a "send a test job" action for jobs.run
+holders with a routing preview (POST /api/routes/resolve) and the existing live job
+view. Update PRODUCT.md's scope line in the same change. A gate-required worker must be
+visibly unavailable for ad-hoc jobs; Atlas enforces it (G4).
+```

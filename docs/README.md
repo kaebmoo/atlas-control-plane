@@ -148,6 +148,10 @@
   sidecar ที่ operate ได้จริง (SQLite dedup + SMTP + Telegram + JSON routes); artifact
   เดียวใช้ทั้ง managed และ BYO; รายการที่ตั้งใจเลื่อน (LINE, calendar, routing UI)
   อยู่ในตาราง Deferred ของแผนนี้
+- [Governance Proof Plan](plans/governance-proof-plan.md) — ทำให้ข้ออ้างด้านการกำกับ
+  "พิสูจน์ได้": guarantee matrix + หลักฐาน (E1/E2), audit log แบบ tamper-evident (G2),
+  ผู้อนุมัติประจำ gate (G1) และ gate-required workers (G4) หลัง ADR, รวม GUI ไว้ที่
+  flow-designer (U0–U3); G3 (SSO) และ U5 รอการตัดสินใจ; DoD + check ต่อ stage
 
 ## Prompt files
 
@@ -169,6 +173,10 @@
   D5/D6 ต้องให้คนยืนยันก่อนรัน
 - [AI Draft Contract Hardening — Spin Prompts](prompts/ai-draft-contract-hardening-spin-prompts.md)
   — prompt ต่อ stage สำหรับ D2b-1→D2b-5 พร้อมวินัยเรื่อง live test ที่เสียเงินจริง
+- [Governance Proof — Spin Prompts](prompts/governance-proof-spin-prompts.md) —
+  kickoff prompts + Shared Preamble + prompt ต่อ stage สำหรับ S0→E1→S1→G2→ADR→G1→G4→E2→
+  U0→U1→U2→U3→W (สอง repo: Atlas + flow-designer); G1/G4 ต้องรอ ADR `Accepted`,
+  G3/U5 ต้องให้คนยืนยันก่อนรัน
 
 ## โครงสร้าง
 
@@ -196,13 +204,15 @@ docs/
 │   ├── ga-completion-plan.md
 │   ├── input-adapter-return-path-plan.md
 │   ├── ai-draft-authoring-plan.md
-│   └── atlas-notify-plan.md
+│   ├── atlas-notify-plan.md
+│   └── governance-proof-plan.md
 ├── prompts/
 │   ├── workflow-engine-spin-prompts.md
 │   ├── sovereign-platform-spin-prompts.md
 │   ├── ga-completion-spin-prompts.md
 │   ├── input-adapter-return-path-spin-prompts.md
-│   └── ai-draft-authoring-spin-prompts.md
+│   ├── ai-draft-authoring-spin-prompts.md
+│   └── governance-proof-spin-prompts.md
 ├── specs/
 │   ├── api-reference-th.md
 │   ├── api-reference-en.md
