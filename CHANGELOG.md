@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Three proposed ADRs** (plan stage ADR; `Status: Proposed`, no code):
+  `docs/adr/0003-human-gate-approvers.md`, `docs/adr/0004-gate-required-workers.md`,
+  `docs/adr/0005-sso-oidc.md`. Each traces the plan's defaults against the code and
+  ends with numbered open questions for the owner. Stages G1, G4 and G3 stay blocked
+  until the matching ADR is `Accepted`.
 - **Tamper-evident audit log** (plan stage G2): every audit row is hash-chained
   (`prev_hash` / `row_hash`, SHA-256, unkeyed) inside the writer's own transaction;
   migration 018 backfills existing rows. New `GET /api/audit/verify` (admin/auditor),

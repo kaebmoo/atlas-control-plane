@@ -67,6 +67,15 @@
   — the optional, nullable input/output contract: bounded JSON-Schema-compatible
   profile, business-input projection, possible-not-guaranteed outputs, direct-run
   version pin, run snapshots, pack behavior, and every deferred item.
+- [ADR 0003 — Human gate approvers](adr/0003-human-gate-approvers.md)
+  — proposed approver role, per-gate eligibility snapshots, requester exclusion,
+  and audited overrides.
+- [ADR 0004 — Gate-required workers](adr/0004-gate-required-workers.md)
+  — proposed worker registry flag, structural graph guard, and enforcement before
+  file push and job dispatch.
+- [ADR 0005 — SSO/OIDC](adr/0005-sso-oidc.md)
+  — proposed Atlas-owned authorization-code flow, account linking, and the provider
+  decisions required before implementation.
 
 ## ปฏิบัติการ / Operations
 
@@ -190,7 +199,11 @@
 docs/
 ├── README.md
 ├── adr/
-│   └── 0001-multi-tenancy-silo-vs-pooled.md
+│   ├── 0001-multi-tenancy-silo-vs-pooled.md
+│   ├── 0002-workflow-interface-contract.md
+│   ├── 0003-human-gate-approvers.md
+│   ├── 0004-gate-required-workers.md
+│   └── 0005-sso-oidc.md
 ├── guides/
 │   ├── web-user-guide-th.md
 │   ├── web-user-guide-en.md
