@@ -49,20 +49,42 @@ curl -H 'Authorization: Bearer <token>' "$BASE_URL/api/workers"
 GET /api/jobs/{job_id}/events?token=<token>
 ```
 
-Query token มีไว้รองรับ browser `EventSource` ที่ตั้ง Authorization header ไม่ได้ ไม่ควรใช้
-กับ request ปกติเพราะ token อาจไปอยู่ใน URL log/history
+Atlas ใช้ prefix `Bearer ` แบบแยกตัวพิมพ์เล็กและใหญ่ ระบบตรวจ credential ที่เลือกเทียบกับ
+`ATLAS_API_TOKEN` ก่อน หากตรงกันจะใช้ identity `legacy` ซึ่งมีสิทธิ์ admin และไม่มี account ID
+จากนั้นจึงตรวจ token รายบัญชีและใช้ role ปัจจุบันของบัญชีที่ active เมื่อยืนยันตัวตนสำเร็จ
+bearer ของ viewer ที่ถูกต้องยังคงได้รับ 403 เมื่อเรียกการเขียนข้อมูล
 
-ตั้ง `ATLAS_LOOPBACK_NO_AUTH=true` เฉพาะ development เพื่อให้ request จาก
-`127.0.0.1` และ `::1` ไม่ต้องใช้ token; request แบบ loopback นี้จะถูกมองเป็น identity
-**admin** ในตัว จึงข้ามการตรวจ role/permission (RBAC) ทั้งหมด — ห้ามเปิดใน deployment ที่ใช้
-ร่วมกันหรือ production; ค่าปริยายที่ปลอดภัยคือ `false`
-ส่วน `ATLAS_API_TOKEN` ยังใช้เป็น legacy admin token ได้
+เมื่อ bypass ไม่มีผล ระบบให้ bearer ที่ไม่ว่างใน header มาก่อน หากไม่มี bearer ดังกล่าว
+Atlas จะใช้ค่า query `token` ตัวแรกที่ parse ได้ เฉพาะคำขอ GET ที่ path ลงท้ายด้วย `/events`
+หาก bearer ที่ไม่ว่างยืนยันตัวตนไม่ผ่าน ระบบจะไม่ใช้ query token แทน
+ตัวเลือกนี้รองรับ `EventSource` ของ browser ควรใช้ header เมื่อทำได้ เนื่องจาก URL อาจถูกบันทึกใน log
+
+**N1.** ค่าเริ่มต้นของ `ATLAS_LOOPBACK_NO_AUTH` คือ `false` เมื่อเปิดสำหรับ development
+จะมีผลเฉพาะ socket peer `127.0.0.1` และ `::1` คำขอที่ไม่มี `Authorization` ใช้
+identity `local` ซึ่งมีสิทธิ์ admin และไม่มี account ID โดยข้าม query token แม้จะส่งมาด้วย
+หากส่ง header ต้องยืนยันตัวตนให้สำเร็จ header ที่ว่าง ใช้ scheme อื่น ผิดรูปแบบ หรือส่งซ้ำ
+ได้รับ HTTP 401 แม้หนึ่งใน header ที่ส่งซ้ำจะมี bearer ที่ถูกต้อง ตัวอย่าง token ที่ได้รับ 401
+ได้แก่ token ที่ไม่รู้จัก หมดอายุ ถูก revoke หรือเป็นของบัญชีที่ถูกปิดใช้งานหรือถูกลบ
+ระบบจะไม่ใช้ query token แทนเมื่อ header ยืนยันตัวตนไม่ผ่าน และจะไม่ใช้ `local` แทนเมื่อ
+RBAC ปฏิเสธคำขอ การจัดการ header ที่ส่งซ้ำนอกเงื่อนไข bypass คงพฤติกรรมเดิม
+
+**D2.** Credential ที่เปรียบเทียบไม่ได้ เช่น bearer ที่มีอักขระนอก ASCII หรือ query token
+ของ event stream ที่ถูกเลือกและมีอักขระดังกล่าว ได้รับ HTTP 401 เดียวกันในทุกโหมดของ bypass
+ข้อผิดพลาดการยืนยันตัวตนมี Content-Type `application/json` และ body
+`{"error":"unauthorized"}` สำหรับ `HEAD` ระบบส่งเฉพาะ headers
+
+bypass ให้สิทธิ์ admin แก่คำขอที่ไม่มี header รวมถึงคำขอจากหน้าเว็บเมื่อไม่ได้กำหนด CORS
+allowlist โดย `local` สามารถสร้างบัญชี admin จริงเพื่อใช้ตัดสิน restricted approval ตามกฎ
+การตัดสินตามปกติ ให้ปิด bypass ใน deployment ที่ใช้ร่วมกันและใน production รวมถึงเมื่อ
+วางหลัง proxy หรือ BFF บนเครื่องเดียวกัน การรับประกันความปลอดภัยของ restricted gate
+อยู่ภายใต้เงื่อนไขว่าปิด bypass
 
 ข้อจำกัดปัจจุบัน:
 
 - ไม่มี TLS ในตัว ควรวางหลัง HTTPS reverse proxy เมื่อใช้ข้ามเครื่อง
-- CORS เป็น `Access-Control-Allow-Origin: *` และอนุญาต headers
-  `authorization`, `content-type`, `x-filename`
+- เมื่อไม่ได้กำหนด allowlist `ATLAS_CORS_ORIGINS` ค่า CORS คือ
+  `Access-Control-Allow-Origin: *` โดยอนุญาต headers `authorization`,
+  `content-type` และ `x-filename`
 - worker token ถูกเข้ารหัสแบบ authenticated ciphertext เมื่อกำหนด
   `ATLAS_SECRET_KEY`; หากไม่กำหนด Atlas จะเตือนและคง plaintext compatibility
   โดย API ไม่ส่งค่ากลับ มีเพียง `token_set`
@@ -74,7 +96,10 @@ Identity endpoints:
   ปริยายใน 8 ชั่วโมง และจำกัด session ที่ใช้งานพร้อมกันต่อผู้ใช้ไว้ 5 รายการ; เมื่อเกินจะ
   revoke เฉพาะ session ที่เก่าที่สุด `GET /api/me` คืน metadata ของ session ซ้ำเพื่อให้ UI
   เตือนก่อนหมดอายุได้
-- `POST /api/auth/logout` revoke per-user token ปัจจุบัน
+- การตรวจ bearer รายบัญชีอัปเดต `last_used_at` แม้เรียกผ่าน loopback หรือถูก RBAC ปฏิเสธ
+  ในขั้นถัดไป `POST /api/auth/logout` revoke token ที่ใช้ยืนยันตัวตนและบันทึก audit ของบัญชี
+  การตรวจพบครั้งแรกว่า token ของบัญชี active หมดอายุและยังไม่ถูก revoke จะ revoke token
+  และบันทึก expiry audit ส่วน `local` ที่เข้าโดยไม่มี header ไม่มี session metadata
 - การล็อกอินที่ล้มเหลวถูกจำกัดในหน่วยความจำด้วย normalized username + direct peer IP ก่อน
   ตรวจรหัสผ่าน (ปริยาย 5 ครั้ง/นาที แล้ว cooldown 60 วินาที) เมื่อถูกจำกัดจะได้ `429` พร้อม
   `Retry-After`; Atlas ไม่เชื่อ `X-Forwarded-For` โดยเจตนา การ restart process จะล้างหน้าต่าง
@@ -84,8 +109,11 @@ Identity endpoints:
   metadata ของ token แสดง `purpose`, `expires_at`, `revoked_at` แต่ไม่แสดง raw token หรือ hash
 - CRUD สำหรับ admin เท่านั้น: `/api/users`, `/api/users/{id}`, `/api/tokens` และ
   `/api/tokens/{id}` พร้อม alias `POST /api/tokens/{id}/revoke`
-- Roles: `viewer` อ่านข้อมูลปกติ, `operator` รัน jobs/workflows และตัดสิน approvals,
-  `auditor` อ่าน audit และ usage เพิ่มเติม และ `admin` มีสิทธิ์ทั้งหมด
+- `viewer` อ่านทรัพยากรทั่วไปได้ `operator` รัน job และ workflow และตัดสิน approval ได้
+  `auditor` อ่าน audit, usage และ delivery เพิ่มเติม ส่วน `admin` มีสิทธิ์ทั้งหมด
+  `approver` มีเฉพาะ `read` และ `approvals.decide` ซึ่งรวมการอ่านทรัพยากรทั่วไปทั้ง
+  instance การดาวน์โหลด การเรียก `/api/me` และ logout สร้างบัญชีได้ด้วย
+  `python3 -m atlas.admin create-user USERNAME --role approver`
 
 ## 3. รูปแบบ request/response
 
@@ -231,6 +259,7 @@ bundle ที่ portable — ตั้งค่าใหม่ต่อ instanc
 | POST | `/api/workflow-triggers/{trigger_id}/fire` | fire manual/schedule/webhook (`202`) |
 | GET | `/api/workflow-triggers/{trigger_id}/events` | trigger event history |
 | GET | `/api/audit?limit=100&from=&to=&format=json\|csv` | audit log / export CSV |
+| GET | `/api/audit/verify` | ตรวจ audit chain ในฐานข้อมูลและคืนค่า head (admin/auditor) |
 | GET | `/api/usage?from=&to=&format=json\|csv` | raw usage ledger (เฉพาะ admin/auditor) |
 | GET | `/api/metrics` | ตัวเลขสรุปเชิงปฏิบัติการ (ทุก role ที่ authenticate แล้ว) |
 
@@ -533,6 +562,39 @@ inherit มัน — ถ้า allowlist เปลี่ยนจน default �
 `DELETE` ลบ definition และ trigger ที่ผูก; run เก่ายังคงอยู่แต่
 `workflow_definition_id` อาจเป็น null ตาม foreign-key behavior
 
+### Selector ผู้อนุมัติของ human gate
+
+กำหนด `approvers` บน `human_gate` เพื่อจำกัดผู้มีสิทธิ์ตัดสินเมื่อเข้า gate ครั้งใหม่
+
+```json
+{"id":"review","type":"human_gate","approvers":{"users":["reviewer"],"roles":["approver"],"exclude_requester":true}}
+```
+
+object รับเฉพาะ `users`, `roles` และ `exclude_requester` ทั้งสอง array ไม่บังคับ
+ค่าเริ่มต้นเป็น array ว่างและสมาชิกที่เป็น string ต้องไม่ซ้ำกัน โดยอย่างน้อยหนึ่ง array
+ต้องมีสมาชิก ระบบจับคู่ username แบบตรงตัว แยกตัวพิมพ์เล็กและใหญ่ ไม่รับชื่อว่างหรือ
+ชื่อที่มี whitespace นำหน้าหรือต่อท้าย role ที่ใช้ได้คือ `admin`, `operator` และ
+`approver` ส่วน `exclude_requester` เป็น boolean ค่าเริ่มต้นคือ false หากต้องการ
+ใช้ legacy gate ให้ละ `approvers` ทั้ง object
+
+เมื่อ selector ไม่ผ่าน validation ระบบคืน HTTP 400 พร้อม
+`{"error":"invalid_gate_approvers","node_key":"review","reason":"invalid_shape"}`
+ระบบรายงาน gate แรกที่ไม่ผ่านตามลำดับ `graph.nodes` โดยเลือกเหตุผลแรกที่ตรงตามลำดับต่อไปนี้
+
+1. `invalid_shape` สำหรับ null, ชนิดข้อมูลผิด, property หรือ role ที่ไม่รู้จัก,
+   ไม่มีรายการให้เลือก, ค่าซ้ำ หรือ string ที่ไม่ถูกต้อง
+2. `role_cannot_decide` เมื่อเป็น role ของ Atlas ที่ไม่มีสิทธิ์ `approvals.decide`
+3. `unknown_user` เมื่อไม่พบ username ที่กำหนดให้ต้องมีบัญชี
+4. `inactive_user` เมื่อบัญชีที่กำหนดให้ต้อง active ไม่อยู่ในสถานะดังกล่าว
+5. `user_cannot_decide` เมื่อบัญชีที่พบไม่มีสิทธิ์ `approvals.decide`
+
+การบันทึกที่ได้สถานะ active การเปิดใช้งาน การเรียก validate โดยตรง และ validation
+ของผล AI draft/repair กำหนดให้ต้องพบบัญชีและบัญชีต้อง active การบันทึกทั่วไปที่ได้
+สถานะอื่นเก็บชื่อที่ยังไม่พบหรือบัญชี inactive ได้ แต่ยังตรวจสิทธิ์ตัดสินของบัญชีที่พบ
+Pack import กำหนดให้ต้องพบทุกบัญชี และบัญชีต้อง active เมื่อ entry เป็น active
+หรือไม่ได้ระบุ status การทำ PUT ที่เปลี่ยนเฉพาะสถานะเป็น `draft` หรือ `disabled`
+จะข้ามการตรวจ selector และเก็บ graph เดิม การแก้ graph ตรวจตามสถานะที่ได้หลังอัปเดต
+
 ### Workflow status คือ execution policy
 
 `status` รับได้เฉพาะ `draft`, `active`, `disabled` (ตอนสร้าง ถ้าไม่ส่งหรือส่ง `null`
@@ -698,6 +760,11 @@ curl -sS -X POST "$BASE_URL/api/workflows/draft" \
 ผล AI ต้องเป็น JSON object เดียวและผ่าน deterministic validation ก่อน API ส่งกลับ
 AI endpoint ไม่ Save/Run อัตโนมัติ
 
+ทดลอง AI draft ด้วย `python3 poc/try_ai_draft.py` เมื่อเปิด bypass บน loopback
+ให้ใช้ Atlas bearer ที่ถูกต้องผ่าน `--token` หรือ `ATLAS_API_TOKEN` หรือไม่กำหนดทั้งสองค่า
+เพื่อเข้าเป็น `local` โดยไม่มี header หากใช้ token เดิมที่ใช้ไม่ได้ หรือ proxy
+หรือ tunnel ส่งต่อ `Authorization` ของระบบอื่น เช่น Basic จะได้รับ HTTP 401
+
 ถ้าคำตอบแรกไม่ใช่ JSON object เดียวหรือไม่ผ่าน validation Atlas จะป้อน error
 (พร้อม draft ที่ถูกปฏิเสธ) กลับให้ builder แก้เอง 1 ครั้งเท่านั้น — หนึ่ง draft
 จึงใช้ builder job สูงสุด 2 งานและอาจใช้เวลานานขึ้นถึงเท่าตัว ถ้า retry สำเร็จ
@@ -822,12 +889,21 @@ curl -sS -X POST "$BASE_URL/api/workflow-runs/wfr_xxx/resume" \
 curl -sS -X POST "$BASE_URL/api/workflow-runs/wfr_xxx/cancel"
 ```
 
-Resume ปกติใช้ได้จาก `paused` เท่านั้น ถ้าเป็น `recovery_required` ต้องยอมรับความเสี่ยง
-side effect ซ้ำอย่างชัดเจน:
+Atlas บันทึกผลสำเร็จของ node และคิวที่อัปเดตในธุรกรรมเดียวกัน
+Resume ปกติใช้ได้จาก `paused` หาก worker หรือ manager node ยังทำงานค้างอยู่ขณะ
+Atlas เริ่มใหม่ run ที่ pause ไว้จะเปลี่ยนเป็น `recovery_required` การ resume แบบปกติ
+ในสถานะนี้จะได้ 400 พร้อม `{"error":"workflow run requires explicit retry_interrupted authorization"}`
+ให้ตั้ง flag ต่อไปนี้เพื่อยอมรับความเสี่ยงที่ side effect จะเกิดซ้ำ
 
 ```json
 {"retry_interrupted":true}
 ```
+
+เมื่อ pause, resume ตามปกติ หรือ cancel เปลี่ยนสถานะ ระบบเขียน audit row หนึ่งแถวโดยระบุผู้เรียก
+และใช้ action `workflow_run.paused`, `workflow_run.resumed` หรือ `workflow_run.cancelled` ตามลำดับ
+แถวของ cancel ระบุ ID ของ approval ที่ค้างและถูกยกเลิกโดยคำขอนั้นใน `details.cancelled_approval_ids`
+เมื่อ cancel run ระบบจะขอยกเลิก job ที่ยังทำงานอยู่และเชื่อมกับ attempt ที่ถูกขัดจังหวะด้วย
+การอนุญาตให้ retry ระหว่าง recovery ยังคงใช้ `workflow.recovery_retry_authorized`
 
 ## 9. Artifacts และ Files
 
@@ -911,8 +987,15 @@ Content endpoint ใช้ได้เฉพาะ artifact `file_ref`
 ## 10. Approvals
 
 ```text
-GET /api/approvals?state=pending&run_id=wfr_xxx&limit=100
+GET /api/approvals?state=pending&run_id=wfr_xxx&eligible=me&limit=100
 ```
+
+ตัวกรองเสริม `eligible=me` ทำงานร่วมกับ `state` และ `run_id` ก่อนเรียงรายการใหม่สุด
+ขึ้นก่อนและจำกัดจำนวน หากละ `state` ระบบจะคืนทุกสถานะ ตัวกรองคืน restricted approval
+ที่มี account ID ของผู้เรียกในรายการที่บันทึกไว้และผู้เรียกยังมีสิทธิ์ตัดสินปัจจุบัน ส่วน
+legacy approval แสดงสำหรับผู้มีสิทธิ์ตัดสินทุกคน รวมถึง `legacy` และ `local`
+สิทธิ์ override เพียงอย่างเดียวไม่ทำให้เข้าตัวกรอง ค่าว่าง ค่าซ้ำ หรือค่าที่ไม่รองรับ
+ได้รับ HTTP 400 `{"error":"invalid_eligible_filter"}`
 
 Gate ปกติ:
 
@@ -929,7 +1012,52 @@ curl -sS -X POST "$BASE_URL/api/approvals/apr_xxx/choose" \
   -d '{"choice":"publish"}'
 ```
 
-ตัดสินใจได้ครั้งเดียว และ run ต้องอยู่ `waiting_for_human` Reject ทำให้ run fail
+ตัดสินได้ครั้งเดียว โดย run ต้องอยู่ในสถานะ `waiting_for_human` Reject ทำให้ run ล้มเหลว
+Approve และ choose คืน HTTP 202 ส่วน reject คืน HTTP 200 ทั้งสามแบบคืน `{approval, run}`
+
+เมื่อเข้า restricted gate ระบบบันทึก account ID ที่มีสิทธิ์สำหรับครั้งนั้นจากผลรวมของบัญชี
+active ที่มีสิทธิ์ตัดสินและตรงกับ username หรือ role ใน graph snapshot ของ run
+ระบบข้ามชื่อที่ไม่ตรงกับบัญชีที่ active และมีสิทธิ์ตัดสินแล้ว เมื่อ `exclude_requester: true`
+ระบบบันทึกและตัดบัญชีผู้ขอเริ่ม run โดยตรงออก แม้บัญชีดังกล่าวไม่ตรงกับ selector
+การเริ่มโดยตรงด้วยบัญชีจริงครอบคลุม relay service account และการ hold หรือ resume
+ยังใช้ผู้ขอเดิม การเริ่มโดยไม่มี account ID การเริ่มจากระบบภายใน run ก่อน G1
+ที่ไม่มีข้อมูลผู้ขอ และ run ที่เริ่มจาก trigger ไม่มีบัญชีที่ต้องตัดออก
+การ insert ซ้ำใช้ snapshot ทั้งสองชุดเดิม เมื่อเข้า gate ครั้งใหม่จึงสร้าง snapshot ใหม่
+
+การตัดสิน restricted approval ในฐานะสมาชิกต้องใช้ account ID ที่บันทึกไว้ โดยบัญชีต้อง
+active และยังมีสิทธิ์ตัดสิน การเปลี่ยนชื่อบัญชียังคงสิทธิ์เดิม ส่วนบัญชีใหม่ที่ใช้ชื่อเดิม
+ไม่ได้รับสิทธิ์ดังกล่าว เมื่อเปิดใช้งานบัญชีเดิมอีกครั้งและมีสิทธิ์ตัดสิน บัญชีนั้นกลับมาตัดสินได้
+`local` และ `legacy` ตัดสิน legacy approval ได้ รวมถึง approval จาก policy
+iteration และรายการที่สร้างก่อน G1 ส่วน restricted approval ต้องใช้บัญชีจริง
+admin ที่ active มีสิทธิ์ตัดสิน และอยู่นอกกลุ่มที่บันทึกไว้ สามารถส่ง
+`{"override":true,"reason":"Documented exception"}` สำหรับ choose ให้ส่ง
+`choice` เป็น string ที่ไม่ว่างใน object เดียวกันด้วย ผู้ขอที่ถูกตัดออกไม่มีสิทธิ์ override
+
+หลังยืนยันตัวตน ผ่าน route RBAC และพบ restricted approval ที่อ้างถึงแล้ว ระบบตรวจ
+สิทธิ์ก่อนตรวจสถานะหรือตัวเลือก admin ที่มีคุณสมบัติอื่นครบต้องส่ง JSON boolean
+`override: true` หากไม่ส่ง body หรือ body ผิดรูปแบบ ไม่ใช่ object หรือใช้ค่า override
+อื่น จะได้รับ HTTP 403 `{"error":"approval_not_eligible"}` เช่นเดียวกับการปฏิเสธสิทธิ์
+กรณีอื่น เมื่อเลือก override ระบบตรวจเหตุผลก่อนตรวจสถานะหรือตัวเลือก เหตุผลต้องเป็น JSON
+string ที่เข้ารหัส UTF-8 ได้ และมี 1–500 Unicode code points หลังตัด whitespace ด้วย
+Python `str.strip()` เหตุผลที่ขาดหาย เป็น null ไม่ใช่ string ว่าง ยาวเกิน หรือมี Unicode
+ที่เข้ารหัสไม่ได้ จะได้รับ HTTP 400 `{"error":"invalid_override_reason"}`
+ระบบบันทึก audit ทุกครั้งที่ปฏิเสธด้วยสองกรณีนี้ ผู้มีสิทธิ์ที่บันทึกไว้และผู้ตัดสิน
+legacy approval ส่งฟิลด์ override มาได้โดยระบบจะข้ามฟิลด์เหล่านี้ และข้าม body
+สำหรับ approve/reject ของผู้เรียกกลุ่มดังกล่าว สัญญาข้อผิดพลาดของ authentication,
+route RBAC, legacy approval และ ID ที่ไม่พบคงเดิม
+
+Approval ที่ API ส่งกลับทุกแห่งมี `decided_by`, `decided_by_username` และ
+`decided_via` ซึ่งเป็น nullable โดยระบุ account ID, username ณ เวลาตัดสิน
+และวิธีตัดสิน `eligible`, `admin_override` หรือ `legacy` การตัดสินด้วย identity
+ที่ไม่มี account ID จะมี ID และ username เป็น null และวิธีเป็น `legacy`
+รายการ pending, cancelled และที่ตัดสินก่อน G1 มีฟิลด์ทั้งสามเป็น null
+การเปลี่ยนชื่อหรือลบบัญชีในภายหลังไม่เปลี่ยนข้อมูลที่บันทึกไว้ API ยังแสดง `reason`
+ที่ผู้สร้าง gate ระบุ เหตุผลของ override อยู่ใน audit เท่านั้น ส่วน ID ของผู้มีสิทธิ์
+ID ที่ถูกตัดออก และผู้ขอเริ่ม run เป็นข้อมูลภายใน
+
+embedded console ยังให้ `approver` อ่านข้อมูลได้อย่างเดียว ผู้ใช้ role นี้ตัดสินผ่าน
+API และ admin ทำ override ผ่าน API จนถึง Flow Designer U1 ปุ่มตัดสินเดิมของ
+console ไม่ส่งคำขอ override
 
 ## 11. Workflow Triggers
 
@@ -957,6 +1085,12 @@ Type/config:
 - `artifact_created`: filter `source_workflow_definition_id`, `key`, `kind`
 - `worker_status_changed`: filter `worker_id`, `status`
 
+Trigger object ที่ API ส่งกลับ รวมถึงผล pack import และ fire มีฟิลด์ read-only
+`created_by` (account ID) และ `created_by_username` ระบบบันทึกทั้งสองฟิลด์เมื่อ
+สร้าง trigger รวมถึง pack import ที่ยืนยันตัวตนแล้ว หากสร้างโดยไม่มี account ID
+ไม่มีผู้เรียก หรือสร้างก่อน G1 ทั้งสองฟิลด์จะเป็น null การแก้ trigger เปลี่ยนชื่อบัญชี
+หรือลบบัญชี ไม่เปลี่ยนค่าที่บันทึกไว้ ฟิลด์ทั้งสองไม่อยู่ใน trigger input หรือ pack export
+
 ### Fire และ dedupe
 
 ```bash
@@ -982,15 +1116,33 @@ object** ยังคงได้ `400` แยกต่างหากเหม�
 satisfy interface ได้ จะบันทึก event เป็น `failed`, ไม่สร้าง run, และยังคงเดินหน้า
 `next_fire_at`/`last_fired_at` ตามปกติ ไม่ค้างที่ slot เดิม
 
+Run object ที่ API ส่งกลับสำหรับ run ใหม่ที่เริ่มจาก trigger มีข้อมูลยืนยันที่มา
+`trigger: {id, created_by, created_by_username}` ซึ่งระบุ trigger ID และผู้สร้าง
+ตามค่าที่บันทึกไว้ ครอบคลุมการเริ่มแบบ manual, webhook, schedule และ internal
+รวมถึง run ที่ซ้อนอยู่ในผล fire การควบคุม run และการตัดสิน approval ส่วน run
+ที่เริ่มโดยตรงและ run เก่าที่ไม่มีข้อมูลที่มาจะไม่มีฟิลด์ `trigger`
+ผู้มีสิทธิ์ `read` อ่านข้อมูลนี้ได้ ระบบเก็บแยกจาก business input, worker payloads
+และ completion webhooks สำหรับการตัดผู้ขอออก ระบบระบุผู้ขอของ run จาก trigger
+ภายในเป็น `system:trigger` เสมอ โดยไม่ขึ้นกับผู้สร้างหรือผู้สั่ง fire
+
 ## 12. Audit
 
 ```bash
 curl -sS "$BASE_URL/api/audit?limit=100"
 ```
 
-แต่ละ entry มี `action`, `actor`, `resource_type`, `resource_id`, `details`, `created_at`
-request ที่ authenticate แล้วใช้ username ส่วน explicit loopback dev/background work อาจใช้
-`local` ไม่มี endpoint ลบ audit (append-only โดยตั้งใจ)
+แต่ละ entry แบบ JSON มี `id`, `action`, `actor`, `resource_type`, `resource_id`, `details`,
+`created_at`, `prev_hash` และ `row_hash`
+คำขอที่ยืนยันตัวตนด้วยบัญชีใช้ username ส่วน legacy bearer ที่กำหนดใช้ `legacy`
+dev bypass ที่ไม่มี header และงานเบื้องหลังตามค่าเริ่มต้นใช้ `local` ไม่มี endpoint
+สำหรับลบ audit ซึ่งเป็นแบบ append-only
+
+Approval audit ใช้ approval ID เป็นคีย์ ระบบบันทึก `approval.admin_override`
+พร้อมกับการตัดสินที่สำเร็จ โดยมี `run_id`, `node_key`, `caller_user_id`,
+`decision` และ `reason` หลังตัด whitespace ทุกครั้งที่ปฏิเสธสิทธิ์หรือเหตุผล
+ระบบบันทึก `approval.decision_denied` ด้วยฟิลด์ระบุรายการเดียวกันโดยละเหตุผล
+กรณีเหตุผลไม่ถูกต้องเพิ่ม `error: "invalid_override_reason"` ค่า `decision`
+ของการพยายามตัดสินหรือผลที่บันทึกคือ `approved`, `rejected` หรือ `chosen`
 
 สำหรับส่งมอบงาน compliance ใช้ `from`/`to` (วันที่หรือ timestamp แบบ ISO 8601,
 รวมค่าขอบช่วง) เพื่อจำกัดช่วงเวลา และ `format=csv` เพื่อ export เป็น CSV — กติกา
@@ -1000,6 +1152,16 @@ request ที่ authenticate แล้วใช้ username ส่วน expli
 curl -sS -H 'Authorization: Bearer <token>' \
   "$BASE_URL/api/audit?from=2026-06-01&to=2026-06-30&format=csv"
 ```
+
+`GET /api/audit/verify` ใช้สิทธิ์ `audit.read` (admin หรือ auditor) และตรวจ log ทั้งหมดตาม ID
+จากน้อยไปมาก ระบบคืน HTTP 200 พร้อม `{ok, count, head_id, head_hash, first_bad_id}`
+`count` คือจำนวนแถวที่จัดเก็บ และค่า head มาจากแถวล่าสุดที่จัดเก็บแม้ `ok` เป็น false
+ค่า head ทั้งสองเป็น null เมื่อ log ว่าง และ `head_hash` เป็น null เช่นกันหากอ่านแฮชที่จัดเก็บ
+เป็นข้อความไม่ได้ `first_bad_id` เป็น null เมื่อ chain ผ่านการตรวจสอบ หากลบแถวตรงกลาง
+`first_bad_id` จะระบุแถวแรกที่ยังอยู่และมีลิงก์ขาด
+
+CSV รูปแบบเดิมไม่มีลายเซ็น ดูการเข้ารหัสแบบ canonical ไฟล์ JSON ที่ลงลายเซ็น
+และข้อจำกัดของการตรวจ chain ในฐานข้อมูลที่ [Audit chain](../concepts-th.md#16-audit-chain)
 
 `GET /api/metrics` คืนตัวเลขสรุปเชิงปฏิบัติการสำหรับ dashboard และการ scrape จาก
 Fleet — จำนวนตาม state ของ workers/jobs/workflow runs, ยอดรวม definition/trigger/
@@ -1197,6 +1359,8 @@ approval ของ `human_gate` ที่ยังไม่ถูกตัดส
 ledger จะได้ยังตอบคำถาม "การเตือนจริงส่งออกไปหรือยัง" ได้ตรง ๆ — และ body มี `test: true` เพื่อให้
 ผู้รับเลือกที่จะไม่ปลุกใครได้ มีแค่กรณีที่ยังไม่ได้ตั้ง URL เท่านั้นที่เป็น 400 ส่วนความล้มเหลวอื่นทั้งหมด — รวมถึงไม่มี
 `ATLAS_SECRET_KEY` และ host ที่ไม่อยู่ใน allowlist — เป็น 200 พร้อม `ok: false` และเหตุผล
+ทุกครั้งที่มีผลการทดสอบ ระบบเขียน audit row `workflow.approval_webhook_tested` หนึ่งแถว
+โดยระบุผู้เรียกและผลแบบ boolean ใน `details.ok`
 
 มีตัวอย่าง receiver ที่รันได้จริงอยู่ที่ `poc/approval_reminder_receiver.py` (Python stdlib)
 ครอบทั้งการตรวจลายเซ็น การกัน delivery ซ้ำ และการ routing — แนะนำให้เริ่มจากไฟล์นั้นแทนการอ่าน
@@ -1236,9 +1400,48 @@ body ด้านบนคือสัญญาที่ประกาศแล
 คำประกาศเดียวกันในรูปแบบ machine-readable — schema ชื่อ `ApprovalOverdueEvent`
 พร้อมตัวอย่าง — อยู่ใต้ `webhooks:` ใน [openapi.yaml](openapi.yaml)
 
+### สัญญา approval_unstaffed รุ่น 1 (contract v1)
+
+Restricted approval ใหม่ที่ไม่มีบัญชีที่มีสิทธิ์จะคงสถานะ pending และพัก run ที่
+`waiting_for_human` Atlas บันทึก audit `approval.unstaffed` โดยใช้ approval ID
+เป็นคีย์ และบันทึก run event `approval_unstaffed` ทั้งสองรายการมี
+`{approval_id, run_id, node_key, cause, reason}` admin ที่มีสิทธิ์สามารถ override ได้
+หรือ operator ที่มีสิทธิ์สามารถยกเลิก run ได้
+
+เมื่อมี outbound service และกำหนด URL ระบบสร้าง delivery หนึ่งรายการใน
+transaction เดียวกับการพัก run และส่งทันที ระบบเลือก `policy.approval_webhook_url`
+จาก definition ปัจจุบันก่อน `ATLAS_APPROVAL_WEBHOOK_URL` และเก็บ URL ที่เลือกไว้
+ใช้เมื่อ retry ระบบใช้ outbound allowlist และการตรึงปลายทางหลัง resolve ตามกฎเดิม
+หาก URL ถูกบล็อก ledger จะมีรายการสถานะ `blocked` เมื่อไม่มี URL หรือ outbound
+service สัญญาณนี้จะปรากฏเฉพาะใน audit และ run event การแจ้งเตือนนี้ไม่ต้องรอ
+ถึงเกณฑ์เวลาและไม่นับเป็นระดับของ overdue reminder ส่วน webhook test ยังส่ง
+probe `approval_overdue`
+
+Body รุ่น 1 ที่ลงลายเซ็นมี `event: "approval_unstaffed"`, `delivery_id`,
+`signed_at`, `cause`, `reason`, `approval: {id, label, reason, created_at}`
+และ `run: {id, node_key, workflow_definition_id, workflow_name}`
+เมื่อ selector ถูกต้องแต่ไม่เหลือบัญชีหลังตัดผู้ขอออก ค่า `cause` คือ
+`empty_eligible_set` และ `reason` ระดับบนเป็น null หาก selector ที่บันทึกไว้
+ผิดโครงสร้าง ค่า `cause` คือ `invalid_gate_approvers` และ `reason` คือ
+`invalid_shape` หรือ `role_cannot_decide` ตามลำดับเดียวกับการตรวจ selector
+หาก object ระบุ boolean `exclude_requester: true` จะยังตัดผู้ขอออก
+ส่วน `approval.reason` เป็นข้อความที่ผู้สร้าง gate ระบุ ใน event ไม่มีค่า selector,
+ID บัญชีหรือรายชื่อผู้มีสิทธิ์ เหตุผล override, credential, ข้อมูลผู้รับ, run input,
+artifact หรือ callback URL
+
+กฎการลงลายเซ็นบน bytes ที่ส่ง การตอบรับโดยเร็ว และจำนวน retry สูงสุด ใช้กฎเดียวกับ
+reminder ผู้รับใช้ ID คงที่ `dlv_apr_<approval_id>_unstaffed` เพื่อ deduplicate
+ระหว่างการ retry แบบอัตโนมัติและแบบสั่งเอง ใช้ `event` แยกจาก reminder และ
+run completion รุ่น 1 อนุญาตให้เพิ่มฟิลด์ หากมีการเปลี่ยนที่ไม่เข้ากันจะใช้ชื่อ event
+ใหม่ เช่น `approval_unstaffed.v2` receiver ที่ยังไม่ได้อัปเดตจะตอบ HTTP 204
+และทิ้ง event ส่วน Atlas Notify ที่อัปเดตแล้วใช้ routing target และ fallback
+เดียวกับ reminder ระดับ 1 ดู schema `ApprovalUnstaffedEvent` ที่อ้างจาก `webhooks:`
+ใน [openapi.yaml](openapi.yaml) ส่วน delivery API แสดง event payload ที่เก็บไว้
+โดยระบบเพิ่มฟิลด์สำหรับการส่งเมื่อ dispatch
+
 ## 15. OpenAPI 3.1
 
-[openapi.yaml](openapi.yaml) ระบุ 63 paths และ 83 operations พร้อม security schemes,
+[openapi.yaml](openapi.yaml) ระบุ 64 paths และ 84 operations พร้อม security schemes,
 parameters, request bodies, response wrappers และ schema references ใช้กับ Swagger UI,
 Redoc, code generator หรือ contract tests ได้
 

@@ -27,14 +27,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from atlas.app import AtlasHttpServer, AtlasRuntime
 from atlas.config import Config
-from atlas.db import now_iso
-from atlas.outbound import _completion_delivery_id
+from atlas.db import Database, now_iso
+from atlas.outbound import OutboundService, _completion_delivery_id
+from atlas.workflows import WorkflowRunner
 
 
 class MockThClawsHandler(BaseHTTPRequestHandler):
@@ -319,6 +321,8 @@ def main() -> None:
             runtime.outbound.deliver_run_completion(runtime.db.get_workflow_run(stuck_run))
             assert {d["id"] for d in runtime.db.list_deliveries(run_id=stuck_run)} == {stuck_delivery["id"]}
             assert {d["id"] for d in runtime.db.list_deliveries(run_id=missing_run["id"])} == {missing_delivery[0]["id"]}
+            check_completion_recovery_after_reminder(runtime, receiver_base)
+            check_completion_recovery_after_manual_delivery(runtime, base_url, receiver_base)
 
             # G. A receiver that answers 200 immediately but drips the body slowly must not hold
             #    a delivery open beyond its timeout (the socket timeout alone would not catch
@@ -426,7 +430,7 @@ def main() -> None:
 
             check_approval_sla(runtime, base_url, receiver_base)
         finally:
-            runtime.close()  # stop the reaper daemon before the tempdir exits
+            runtime.close()
             server.shutdown()
             server.server_close()
             server_thread.join(timeout=2)
@@ -437,7 +441,50 @@ def main() -> None:
             mock_receiver.server_close()
             mock_receiver_thread.join(timeout=2)
 
+    check_reconcile_shutdown()
     print("outbound delivery check ok")
+
+
+def check_reconcile_shutdown() -> None:
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "atlas.sqlite"
+        db = Database(path)
+        run = db.create_workflow_run({"state": "succeeded"})
+        callback = "http://127.0.0.1:1/reply"
+        for delivery_id in ("shutdown-1", "shutdown-2"):
+            db.create_delivery({"id": delivery_id, "run_id": run["id"], "url": callback})
+        config = Config(
+            host="127.0.0.1", port=0, db_path=path, api_token=None, request_timeout_seconds=2,
+            enable_loopback_without_token=True, secret_key="shutdown-check", outbound_allowlist=("127.0.0.1",),
+        )
+        started = threading.Event()
+        runtime_ready = threading.Event()
+        seen: list[bool] = []
+
+        def send_until_close(*args):
+            started.set()
+            assert runtime_ready.wait(2)
+            seen.append(runtime._outbound_stop.wait(2))
+            return 200
+
+        with patch("atlas.outbound._send", side_effect=send_until_close) as send:
+            runtime = AtlasRuntime(config)
+            with patch.object(runtime._outbound_thread, "join", wraps=runtime._outbound_thread.join) as join:
+                try:
+                    runtime_ready.set()
+                    assert started.wait(2)
+                finally:
+                    runtime.close()
+                join.assert_called_once()
+                assert join.call_args.kwargs["timeout"] > 0
+            assert not runtime._outbound_thread.is_alive()
+            assert seen == [True], seen
+            assert send.call_count == 1
+        assert [d["status"] for d in db.list_deliveries(run_id=run["id"])] == ["pending", "pending"]
+        with patch("atlas.outbound._send", return_value=200) as send:
+            OutboundService(db, runtime.outbound.settings).reconcile()
+            assert send.call_count == 2
+        assert [d["status"] for d in db.list_deliveries(run_id=run["id"])] == ["delivered", "delivered"]
 
 
 def start_run(base_url: str, definition_id: str, callback_url: str, correlation_id: str) -> str:
@@ -454,6 +501,90 @@ def start_run(base_url: str, definition_id: str, callback_url: str, correlation_
     )
     assert status == 202, payload
     return payload["run"]["id"]
+
+
+def check_completion_recovery_after_reminder(runtime: AtlasRuntime, receiver_base: str) -> None:
+    reminder_path = "/reply/restart-reminder"
+    completion_path = "/reply/restart-completion"
+    db = runtime.db
+    definition = db.create_workflow_definition(
+        {
+            "status": "active",
+            "name": "Completion recovery after reminder",
+            "graph": {"start": "gate", "nodes": [{"id": "gate", "type": "human_gate"}], "edges": []},
+            "policy": {
+                "approval_webhook_url": receiver_base + reminder_path,
+                "approval_overdue_hours": [1],
+            },
+        }
+    )
+    waiting = runtime.workflows.run_workflow(
+        definition["id"], {"_meta": {"reply": {"mode": "webhook", "callback_url": receiver_base + completion_path}}},
+    )
+    run_id = waiting["id"]
+    approval = db.list_approvals(state="pending", run_id=run_id)[0]
+    with db.connect() as conn:
+        conn.execute("UPDATE approvals SET created_at = ? WHERE id = ?", ("2000-01-01T00:00:00Z", approval["id"]))
+    assert runtime.triggers.sweep_overdue_approvals() == 1
+    reminder, = db.list_deliveries(run_id=run_id)
+    assert reminder["payload"]["event"] == "approval_overdue"
+    assert reminder["payload"]["approval"]["id"] == approval["id"]
+    assert reminder["status"] == "delivered" and reminder["attempts"] == 1
+
+    # Persist the real approval and run outcome, then leave the completion hook uncalled
+    # to model a crash before the completion delivery was inserted.
+    WorkflowRunner(db, runtime.jobs).approve_approval(approval["id"])
+    wait_for_run(runtime, run_id)
+    assert db.list_deliveries(run_id=run_id) == [reminder]
+    assert not [post for post in MockReceiverHandler.received if post["path"] == completion_path]
+
+    restarted = OutboundService(Database(db.path), runtime.outbound.settings)
+    restarted.reconcile()
+    completion_id = _completion_delivery_id(run_id)
+    rows = {row["id"]: row for row in db.list_deliveries(run_id=run_id)}
+    assert set(rows) == {reminder["id"], completion_id}, rows
+    completion = rows[completion_id]
+    assert completion["status"] == "delivered" and completion["attempts"] == 1, completion
+    with db.connect() as conn:
+        assert conn.execute("SELECT payload FROM deliveries WHERE id = ?", (completion_id,)).fetchone()[0] is None
+    posts = [post for post in MockReceiverHandler.received if post["path"] == completion_path]
+    assert len(posts) == 1, posts
+    post = posts[0]
+    body = post["body"]
+    assert body["delivery_id"] == completion_id and body["run_id"] == run_id and body["state"] == "succeeded", body
+    assert "event" not in body
+    expected = "sha256=" + hmac.new(SECRET_KEY.encode(), post["raw"], hashlib.sha256).hexdigest()
+    assert hmac.compare_digest(post["signature"], expected)
+
+    restarted.reconcile()
+    assert {row["id"]: row for row in db.list_deliveries(run_id=run_id)} == {reminder["id"]: reminder, completion_id: completion}
+    assert [item for item in MockReceiverHandler.received if item["path"] == completion_path] == posts
+    assert len([item for item in MockReceiverHandler.received if item["path"] == reminder_path]) == 1
+
+
+def check_completion_recovery_after_manual_delivery(
+    runtime: AtlasRuntime, base_url: str, receiver_base: str,
+) -> None:
+    path = "/reply/restart-manual"
+    db = runtime.db
+    run = db.create_workflow_run({
+        "name": "Completion sent manually", "state": "succeeded", "finished_at": now_iso(),
+        "input": {"_meta": {"reply": {"mode": "webhook", "callback_url": receiver_base + path}}},
+    })
+    run_id = run["id"]
+    assert db.list_deliveries(run_id=run_id) == []
+    status, body = request_json(base_url, "POST", f"/api/workflow-runs/{run_id}/deliver")
+    assert status == 202, body
+    delivery, = db.list_deliveries(run_id=run_id)
+    assert delivery["status"] == "delivered" and delivery["id"] != _completion_delivery_id(run_id)
+    with db.connect() as conn:
+        assert conn.execute("SELECT payload FROM deliveries WHERE id = ?", (delivery["id"],)).fetchone()[0] is None
+    posts = [post for post in MockReceiverHandler.received if post["path"] == path]
+    assert len(posts) == 1 and posts[0]["body"]["delivery_id"] == delivery["id"]
+
+    OutboundService(Database(db.path), runtime.outbound.settings).reconcile()
+    assert db.list_deliveries(run_id=run_id) == [delivery]
+    assert [post for post in MockReceiverHandler.received if post["path"] == path] == posts
 
 
 def check_approval_sla(runtime: AtlasRuntime, base_url: str, receiver_base: str) -> None:

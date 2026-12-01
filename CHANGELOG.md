@@ -7,8 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Restart recovery of paused runs** (plan stage B1): a run paused while a worker or
+  manager node was in flight no longer re-dispatches that node on a plain resume after an
+  Atlas restart. Startup reconciliation moves it to `recovery_required`, and a plain
+  `POST /api/workflow-runs/{run_id}/resume` returns the existing 400 asking for
+  `retry_interrupted`. Clean pauses and held runs resume as before.
+- **Atomic node checkpoint**: a node's terminal outcome, its events and edges, and the
+  run's queue and counters are now committed in one transaction, so a crash can no longer
+  leave a finished node at the head of the queue to be dispatched again.
+- **Completion webhook reconciliation**: a completion delivery lost in a crash is now
+  re-created on the next start even when the run already has other delivery rows (for
+  example an approval reminder). On upgrade, runs affected by the old behavior receive
+  their missing completion webhook at first start.
+- Cancelling a run in `recovery_required` now also cancels the still-running jobs of its
+  interrupted nodes. Shutdown stops and waits for startup outbound reconciliation.
+
 ### Added
 
+- **Gate approvers** (plan stage G1, [ADR 0003](docs/adr/0003-human-gate-approvers.md)): a
+  `human_gate` can carry `approvers` (`users`, `roles`, `exclude_requester`). Atlas stores the
+  eligible accounts with each approval when the gate opens, and only those accounts — with
+  current decision permission — can approve, reject or choose. An admin outside the set can
+  decide only with `override: true` and a mandatory `reason`; the excluded requester and the
+  ID-less `local` / `legacy` identities cannot. Every refusal is audited. Gates without
+  `approvers` keep their existing behaviour.
+- New role **`approver`**: read access plus approval decisions, nothing else.
+- Every Approval returns `decided_by`, `decided_by_username` and `decided_via`
+  (`eligible` | `admin_override` | `legacy`). Triggers return `created_by` and
+  `created_by_username`; new trigger-started runs return a `trigger` receipt.
+- `GET /api/approvals?eligible=me` lists the approvals the caller can decide.
+- A gate that opens with nobody eligible stays pending and sends one signed
+  `approval_unstaffed` alert (contract v1) on the approval webhook; the `notify/` sidecar
+  turns it into a human notification.
+- Typed `400 invalid_gate_approvers` (`node_key`, `reason`) on workflow saves, activation,
+  validation, pack import and AI draft/repair. Schema migration 019.
+- **Behaviour change (owner-approved, ADR 0003 N1):** with `ATLAS_LOOPBACK_NO_AUTH=true`, a
+  request that sends an `Authorization` header is now authenticated: a valid token keeps its
+  own account and role, and a stale, malformed, non-Bearer or duplicate header gets
+  `401 unauthorized` instead of running as the `local` admin. Requests without the header
+  are unchanged.
+- **Behaviour change (owner-approved, ADR 0003 D2):** a credential that cannot be compared
+  (for example a non-ASCII bearer) gets `401 unauthorized` instead of a 500.
+
+- **Three proposed ADRs** (plan stage ADR; `Status: Proposed`, no code):
+  `docs/adr/0003-human-gate-approvers.md`, `docs/adr/0004-gate-required-workers.md`,
+  `docs/adr/0005-sso-oidc.md`. Each traces the plan's defaults against the code and
+  ends with numbered open questions for the owner. Stages G1, G4 and G3 stay blocked
+  until the matching ADR is `Accepted`.
+- **Tamper-evident audit log** (plan stage G2): every audit row is hash-chained
+  (`prev_hash` / `row_hash`, SHA-256, unkeyed) inside the writer's own transaction;
+  migration 018 backfills existing rows. New `GET /api/audit/verify` (admin/auditor),
+  `python3 -m atlas.admin audit-verify`, and a signed audit export with offline verify
+  (`python3 -m atlas.usage audit-export` / `audit-verify`). Audit rows returned by
+  `GET /api/audit` gain `prev_hash` and `row_hash` (additive). Limit: a consistent
+  rewrite of the whole chain, or of a tail no recorded head covers, is only detectable
+  by comparing with a head recorded earlier outside the database.
+- **Run control and webhook tests are now audited**: `POST /api/workflow-runs/{id}/pause`,
+  `/resume` and `/cancel` and `POST /api/workflows/{id}/test-approval-webhook` each write
+  an audit row with the acting identity (`workflow_run.paused` / `.resumed` /
+  `.cancelled`, `workflow.approval_webhook_tested`); a cancel records the approvals it
+  cancelled. Pause and resume are now atomic check-and-set transitions.
+- **Status and positioning docs** (`docs/status-en.md`, `docs/status-th.md`, plan stage
+  S1): what Atlas is (a process control plane; the workflow is the unit of control),
+  what is shipped — each capability cited to its guarantee-matrix id — what is not
+  guaranteed, components and repositories (flow-designer is the product GUI, the
+  embedded console is the minimal ops fallback, atlas-control-web retired 2026-11-30),
+  and a dated layer comparison. `scripts/check_docs.py` now enforces EN/TH heading,
+  section-number and guarantee-id parity for the pair, and that every matrix row is
+  cited. Docs only.
+- **Governance guarantee matrix** (`docs/specs/guarantee-matrix.md`, plan stage E1):
+  every governance claim has an id (`GM-01`…`GM-28`), one level (`enforced-atlas`,
+  `enforced-worker`, `declared`, `not-guaranteed`), its mechanism, the hermetic check
+  that proves it and its limits. New gate check `scripts/check_guarantees.py` validates
+  the matrix citations and runs a hand-written role × route permission matrix (including
+  approval decisions denied to `viewer`/`auditor`) against a real hermetic server. No
+  behavior change in `atlas/`.
 - **Deliveries view in the embedded dashboard** (admin/operator/auditor): the
   outbound ledger — approval reminders and run-completion webhooks — with
   status filter chips, an attention nav badge counting `failed` (dead-lettered)

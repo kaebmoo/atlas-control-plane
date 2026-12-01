@@ -458,6 +458,21 @@ Manager worker ต้องตอบ JSON ล้วน:
 - เปลี่ยน choice ID ต้อง refactor `human_selected.choice` ทุกเส้นแบบ atomic
 - ลบ choice ที่ยังมี edge อ้างอยู่ต้อง block หรือขอให้ลบ edge พร้อมกัน
 
+Object เสริม `approvers` จำกัดผู้มีสิทธิ์ตัดสินเมื่อเข้า gate แต่ละครั้ง ตัวอย่าง
+`{"roles":["approver"],"exclude_requester":true}` เลือกบัญชี approver ที่ active
+และตัดบัญชีที่ขอเริ่ม run โดยตรงออก ให้คง object เดิมเมื่อ round-trip รวมถึงค่า false
+ที่ระบุไว้ หากต้องการใช้สิทธิ์ตาม role แบบ legacy ให้ละ `approvers` ทั้ง object
+object ต้องไม่เป็น null รับเฉพาะ `users`, `roles` และ `exclude_requester`
+และต้องมีสมาชิกใน selector อย่างน้อยหนึ่ง array แต่ละ array ใช้ string ที่ไม่ซ้ำ
+ระบบจับคู่ username แบบตรงตัว แยกตัวพิมพ์เล็กและใหญ่ และไม่รับ whitespace
+นำหน้าหรือต่อท้าย เลือก role จาก `atlas_deciding_roles` (`admin`, `operator`,
+`approver`) ซึ่งแยกจาก worker role ส่วน `exclude_requester` เป็น boolean
+ค่าเริ่มต้น false
+
+ผู้ใช้ role `approver` ตัดสินผ่าน API เท่านั้น และ admin ทำ override ผ่าน API
+จนถึง Flow Designer U1 ส่วน embedded console ยังให้ approver อ่านข้อมูลได้อย่างเดียว
+ปุ่มเดิมของ admin และ operator ใช้สิทธิ์การตัดสินตามปกติและส่งคำขอ override ไม่ได้
+
 ## 8. Edge และ condition specification
 
 edge canonical:
@@ -634,7 +649,7 @@ Artifact reference ไม่สร้าง execution dependency อัตโน
 | `allowed_workspace_ids` | string[] | allowlist workspace |
 | `stop_on_first_failure` | boolean | true = หยุดเมื่อ branch แรก fail |
 | `file_handoff` | boolean | เปิดใช้ edge `push_files` (T9b); ปิดโดย default |
-| `approval_webhook_url` | string หรือ null | D2c-2: ปลายทางที่ Atlas POST event `approval_overdue` ของ workflow นี้; override `ATLAS_APPROVAL_WEBHOOK_URL` และยังถูก outbound allowlist คุม |
+| `approval_webhook_url` | string หรือ null | ปลายทางของ event `approval_overdue` และ `approval_unstaffed` ใช้ก่อน `ATLAS_APPROVAL_WEBHOOK_URL` และต้องผ่าน outbound allowlist |
 | `approval_overdue_hours` | integer[] | D2c-2: ชั่วโมงเรียงจากน้อยไปมากห้ามซ้ำ ที่จะเตือนเมื่อ approval ยังค้าง ตำแหน่งใน list คือระดับ escalation เช่น `[72, 168]` = level 1 ที่ 72 ชม. และ level 2 ที่ 168 ชม. |
 
 ค่าแนะนำสำหรับ workflow ใหม่:
@@ -788,6 +803,12 @@ flowchart LR
 - route ไม่ขัด policy allowlists
 - trigger `source_workflow_definition_id` และ `worker_id` อ้าง resource ที่มีจริง
 - AI ห้ามสร้าง ID ที่ไม่อยู่ใน context
+
+Atlas ตรวจ selector ของ human gate กับ account directory ของตัวเอง การบันทึกแบบ
+draft เก็บชื่อที่ยังไม่มีบัญชีหรือบัญชีที่ไม่ active ไว้ได้ ส่วนการบันทึกแบบ active
+การ validate โดยตรง และผลลัพธ์ AI draft/repair ที่ผ่านการ validate ต้องอ้างถึงผู้ตัดสิน
+(decider) ที่มีอยู่จริงและ active ให้แสดง response แบบ typed `invalid_gate_approvers`
+โดยใช้ `node_key` และ `reason` ดู [สัญญา selector ใน API](api-reference-th.md#selector-ผู้อนุมัติของ-human-gate)
 
 ### 15.4 Error format สำหรับ UI และ AI
 

@@ -27,6 +27,11 @@ hand.
 
 ## Positioning
 
+Atlas is a **process control plane**: the versioned workflow, not a chat room or
+an agent workspace, is the unit of control. What is shipped, what is enforced
+and what is not guaranteed is stated in [Atlas status (English)](docs/status-en.md)
+and [Atlas status (Thai)](docs/status-th.md).
+
 Deliberately sovereign and self-contained: pure Python stdlib server
 (`http.server`) plus SQLite — no external database, no framework, no external
 network dependencies, HMAC-signed usage export for air-gapped transfer. Atlas

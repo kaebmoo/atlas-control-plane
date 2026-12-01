@@ -74,6 +74,12 @@ pick a story. The Atlas dashboard at http://127.0.0.1:8787 stays useful side-by-
 
 With a real API token instead of the loopback bypass:
 
+> **Loopback bypass and tokens (Atlas G1).** With `ATLAS_LOOPBACK_NO_AUTH=true`, leave
+> `ATLAS_TOKEN` unset to run as the headerless `local` admin, or set a **valid** Atlas token
+> to run as that account. A stale token (for example after a dev DB reset) now gets
+> `401 unauthorized` instead of silently working as `local`, and so does a non-Atlas
+> `Authorization` header forwarded by a proxy or tunnel (for example HTTP Basic).
+
 ```bash
 python3 -m atlas.admin create-admin admin      # prints the token once
 export ATLAS_TOKEN='<token>'

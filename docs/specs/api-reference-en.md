@@ -49,22 +49,43 @@ Or as a query parameter:
 GET /api/jobs/{job_id}/events?token=<token>
 ```
 
-The query token primarily supports browser `EventSource`, which cannot set an
-Authorization header. Do not use it for ordinary requests because URLs may be
-recorded in logs and history.
+Atlas recognizes the case-sensitive `Bearer ` prefix. It checks the selected
+credential against `ATLAS_API_TOKEN` first, yielding the ID-less `legacy` admin
+on a match. Otherwise it checks the account directory and uses the active
+account's current role. A valid viewer bearer still receives 403 on a write.
 
-Set `ATLAS_LOOPBACK_NO_AUTH=true` explicitly for local development to allow
-requests seen as `127.0.0.1` or `::1` without a token. Such a loopback request is
-treated as the built-in **admin** identity, so it bypasses every role/permission
-(RBAC) check — keep it off in any shared or production deployment. The secure
-default is `false`. A configured `ATLAS_API_TOKEN` remains accepted as a legacy
-admin token.
+Without the loopback bypass, a non-empty header bearer takes precedence. If
+there is no non-empty header bearer, Atlas selects the first parsed `token`
+query value only on a GET whose path ends in `/events`. A failed non-empty
+bearer prevents query fallback. The query option supports browser
+`EventSource`. Prefer the header when possible because URLs can be logged.
+
+**N1.** `ATLAS_LOOPBACK_NO_AUTH` defaults to `false`. When explicitly enabled
+for development, it applies only to socket peers `127.0.0.1` and `::1`. A
+headerless request uses the ID-less `local` admin and ignores any query token.
+A present header must authenticate. Empty, non-Bearer, malformed and duplicate
+headers all get HTTP 401, including duplicates with a valid bearer. Unknown,
+expired and revoked tokens and tokens for disabled or deleted accounts also
+get 401. A query token cannot rescue a failed header, and RBAC refusal never
+falls back to `local`. Duplicate-header handling outside the bypass is unchanged.
+
+**D2.** An uncomparable credential, such as a non-ASCII bearer or selected
+event-stream query token, gets the same HTTP 401 in every bypass mode. The
+authentication error is `application/json` with `{"error":"unauthorized"}`.
+`HEAD` sends headers only.
+
+The bypass grants headerless admin access, including to browser pages when the
+CORS allowlist is unset. A `local` admin can create a real admin account that
+can decide restricted approvals under the normal decision rules. Keep the
+bypass off in shared and production deployments, including behind a co-located
+proxy or BFF. Restricted-gate security assumes the bypass is off.
 
 Current limitations:
 
 - No built-in TLS; use an HTTPS reverse proxy for remote access.
-- CORS uses `Access-Control-Allow-Origin: *` and allows `authorization`,
-  `content-type`, and `x-filename` headers.
+- With no `ATLAS_CORS_ORIGINS` allowlist, CORS uses
+  `Access-Control-Allow-Origin: *`. It allows `authorization`, `content-type`,
+  and `x-filename` headers.
 - Worker tokens use authenticated ciphertext when `ATLAS_SECRET_KEY` is set;
   without it Atlas warns and preserves plaintext compatibility. Responses expose
   only `token_set`.
@@ -76,7 +97,11 @@ Identity endpoints:
   expire after 8 hours by default and are capped at five active sessions per user;
   creating another revokes only the oldest session. `GET /api/me` repeats the
   session metadata so a UI can warn before expiry.
-- `POST /api/auth/logout` revokes the current per-user token.
+- Account bearer verification updates `last_used_at` even on loopback or
+  before a later RBAC refusal. `POST /api/auth/logout` revokes the authenticated
+  token and audits the account. The first expiry check of an unrevoked token
+  for an active account revokes it and writes the expiry audit. Headerless
+  `local` has no session metadata.
 - Failed login attempts are bounded in memory by normalized username + direct peer
   IP before password verification (default: 5 attempts/minute, then 60-second
   cooldown). A limited login returns `429` with `Retry-After`; Atlas deliberately
@@ -88,8 +113,12 @@ Identity endpoints:
   never a raw token or hash.
 - Admin-only CRUD: `/api/users`, `/api/users/{id}`, `/api/tokens`, and
   `/api/tokens/{id}`. `POST /api/tokens/{id}/revoke` is an additive revoke alias.
-- Roles: `viewer` reads normal resources; `operator` runs jobs/workflows and
-  decides approvals; `auditor` additionally reads audit and usage data; `admin` has all permissions.
+- `viewer` has ordinary read access. `operator` runs jobs/workflows and
+  decides approvals. `auditor` also reads audit, usage and deliveries.
+  `admin` has all permissions. `approver` has exactly `read` and
+  `approvals.decide`, including instance-wide ordinary reads, downloads,
+  `/api/me` and logout. Use
+  `python3 -m atlas.admin create-user USERNAME --role approver` to provision one.
 
 ## 3. Request and response conventions
 
@@ -237,6 +266,7 @@ after import via `PUT /api/workflows/{id}`.
 | POST | `/api/workflow-triggers/{trigger_id}/fire` | Fire manual/schedule/webhook (`202`) |
 | GET | `/api/workflow-triggers/{trigger_id}/events` | Trigger event history |
 | GET | `/api/audit?limit=100&from=&to=&format=json\|csv` | Audit log / CSV export |
+| GET | `/api/audit/verify` | Verify the local audit chain and return its head (admin/auditor) |
 | GET | `/api/usage?from=&to=&format=json\|csv` | Raw usage ledger (admin/auditor only) |
 | GET | `/api/metrics` | Aggregate operational counters (any authenticated role) |
 
@@ -558,6 +588,42 @@ treated as `{}`). `DELETE` removes the definition and its triggers. Historical r
 remain, while their `workflow_definition_id` may become null according to the
 foreign-key behavior.
 
+### Human gate approver selectors
+
+Set `approvers` on a `human_gate` to restrict decisions for new visits:
+
+```json
+{"id":"review","type":"human_gate","approvers":{"users":["reviewer"],"roles":["approver"],"exclude_requester":true}}
+```
+
+The object accepts only `users`, `roles` and `exclude_requester`. Each
+array is optional, defaults to empty and must contain unique strings. At
+least one array must be non-empty. Usernames are exact, case-sensitive
+and non-empty. Surrounding whitespace is invalid. Allowed roles are
+`admin`, `operator` and `approver`. `exclude_requester` is a boolean
+and defaults to false. Omit `approvers` for a legacy gate.
+
+Selector errors return HTTP 400 with
+`{"error":"invalid_gate_approvers","node_key":"review","reason":"invalid_shape"}`.
+For the first failing gate in `graph.nodes` order, Atlas returns the first
+applicable reason below.
+
+1. `invalid_shape` for null, invalid types, unknown properties or roles,
+   missing selections, duplicates or invalid strings.
+2. `role_cannot_decide` for a known Atlas role without `approvals.decide`.
+3. `unknown_user` when a required username cannot be resolved.
+4. `inactive_user` when an account must be active and is inactive.
+5. `user_cannot_decide` when a resolved account lacks `approvals.decide`.
+
+Active saves and activation, explicit validation, and AI draft/repair
+validation require known, active accounts. Ordinary non-active saves can
+retain unresolved or inactive names and still check resolved users'
+decision permission. Pack import always requires known accounts and requires
+active accounts for active entries, including entries with omitted status.
+A status-only PUT to `draft` or `disabled` skips selector validation
+and preserves the stored graph. Graph edits apply the validation for the
+resulting status.
+
 ### Workflow status is execution policy
 
 `status` accepts exactly `draft`, `active`, or `disabled` (on create, omitted or
@@ -736,6 +802,12 @@ curl -sS -X POST "$BASE_URL/api/workflows/draft" \
 AI must return one JSON object, and deterministic validation runs before the API
 returns it. The endpoint never automatically saves or runs the draft.
 
+To try the AI draft demo, run `python3 poc/try_ai_draft.py`. On
+bypass-enabled loopback, use a valid Atlas bearer via `--token` or
+`ATLAS_API_TOKEN`, or leave both unset for headerless `local` access.
+A stale configured token or a non-Atlas `Authorization` header forwarded
+by a proxy or tunnel, such as Basic, gets HTTP 401.
+
 If the first reply is not one JSON object or fails validation, Atlas feeds the
 error (and the rejected draft) back to the builder for exactly one bounded
 retry, so a draft spends at most two builder jobs and can take up to twice the
@@ -872,12 +944,21 @@ curl -sS -X POST "$BASE_URL/api/workflow-runs/wfr_xxx/resume" \
 curl -sS -X POST "$BASE_URL/api/workflow-runs/wfr_xxx/cancel"
 ```
 
-Ordinary Resume works only from `paused`. A `recovery_required` run requires
-explicit acceptance of duplicate-side-effect risk:
+Atlas saves successful node outcomes and their queue advances together.
+Ordinary Resume works from `paused`. If a worker or manager node was still in flight
+when Atlas restarted, the paused run moves to `recovery_required`. A plain resume
+then returns 400 with `{"error":"workflow run requires explicit retry_interrupted authorization"}`.
+Set the following flag to accept the risk of duplicate side effects.
 
 ```json
 {"retry_interrupted":true}
 ```
+
+A state-changing pause, ordinary resume, or cancel writes one audit row with the caller as
+`workflow_run.paused`, `workflow_run.resumed`, or `workflow_run.cancelled`. The cancel row lists
+the pending approvals cancelled by that request in `details.cancelled_approval_ids`.
+Cancelling a run also requests cancellation of active jobs linked to interrupted attempts.
+Recovery retry authorization continues to use `workflow.recovery_retry_authorized`.
 
 ## 9. Artifacts and Files
 
@@ -966,8 +1047,15 @@ The content endpoint works only for `file_ref` artifacts.
 ## 10. Approvals
 
 ```text
-GET /api/approvals?state=pending&run_id=wfr_xxx&limit=100
+GET /api/approvals?state=pending&run_id=wfr_xxx&eligible=me&limit=100
 ```
+
+The optional `eligible=me` filter intersects `state` and `run_id` before
+newest-first sorting and limiting. Omit `state` to include all states.
+It returns restricted rows for saved members with current decision permission,
+and legacy rows for any caller with that permission, including `legacy`
+and `local`. Override authority alone does not qualify. An empty, repeated
+or unsupported value returns HTTP 400 `{"error":"invalid_eligible_filter"}`.
 
 Normal gate:
 
@@ -985,7 +1073,56 @@ curl -sS -X POST "$BASE_URL/api/approvals/apr_xxx/choose" \
 ```
 
 An approval can be decided once, and its run must be `waiting_for_human`.
-Reject fails the run.
+Reject fails the run. Approve and choose return HTTP 202, and reject returns
+200. All three return `{approval, run}`.
+
+For restricted gates, Atlas saves the eligible account IDs when the visit
+opens, using the union of active deciders matched by username or role in
+the run's graph snapshot. Names that no longer match an active decider
+are skipped. With `exclude_requester: true`, Atlas saves and excludes the
+direct requesting account even if it did not match a selector. Direct starts
+authenticated with a real account include relay service accounts and keep
+the original requester through hold and resume. ID-less starts, internal
+starts, pre-G1 runs without a requester, and trigger starts exclude nobody.
+Repeated inserts preserve both snapshots. Each new visit takes new snapshots.
+
+Restricted member decisions require a saved account ID and the account's
+current active status and decision permission. A rename preserves assignment,
+while reusing a username for a new account does not transfer it. An otherwise
+eligible account can decide again after re-enablement with decision permission.
+`local` and `legacy` can decide legacy approvals, including policy iteration
+approvals and approvals inserted before G1. Restricted approvals require a
+real account. An active out-of-set admin with decision permission may send
+`{"override":true,"reason":"Documented exception"}` and, for choose, a
+non-empty string `choice` in the same object. A saved excluded requester
+cannot override.
+
+After authentication, route RBAC and lookup of an existing restricted
+approval, Atlas checks eligibility before state or choice. An otherwise
+qualified admin must send the JSON boolean `override: true`. Missing,
+malformed or non-object bodies and other override values give HTTP 403
+`{"error":"approval_not_eligible"}`, as does any other eligibility refusal.
+With opt-in, Atlas checks the reason before state or choice. It must be a
+UTF-8-encodable JSON string of 1–500 Unicode code points after Python
+`str.strip()`. Missing, null, non-string, blank, overlong or invalid
+Unicode reasons give HTTP 400 `{"error":"invalid_override_reason"}`.
+Both denials are audited on every attempt. Eligible and legacy callers'
+override fields are ignored, and their approve/reject calls ignore the
+body. Authentication, outer RBAC and legacy and unknown-ID errors retain
+their existing contracts.
+
+Every public approval includes nullable `decided_by`, `decided_by_username`
+and `decided_via`. These record the deciding account ID, decision-time
+username and method `eligible`, `admin_override` or `legacy`. A decision
+by an ID-less identity has null ID and username and method `legacy`.
+Pending and cancelled approvals and decisions made before G1 have null receipt fields. Later
+renames and deletions leave the receipt intact. The authored gate `reason`
+remains public. Override rationale appears only in audit. The eligibility
+IDs, excluded ID and run requester are private.
+
+The embedded console remains read-only for `approver`. Approver decisions
+and admin overrides use the API until Flow Designer U1. The console's
+existing decision buttons cannot request an override.
 
 ## 11. Workflow Triggers
 
@@ -1011,6 +1148,13 @@ Types/config:
 - `workflow_run_completed`: filters `source_workflow_definition_id`, `state`
 - `artifact_created`: filters `source_workflow_definition_id`, `key`, `kind`
 - `worker_status_changed`: filters `worker_id`, `status`
+
+Public trigger objects, including pack-import and fire results, expose
+read-only `created_by` (account ID) and `created_by_username`. Atlas captures
+both at creation, including authenticated pack imports. ID-less or
+caller-free creations and pre-G1 entries have null fields. Trigger edits,
+account renames and account deletion leave the stored values intact.
+Trigger inputs and pack exports exclude the fields.
 
 ### Fire and deduplication
 
@@ -1041,16 +1185,34 @@ trigger) that can never satisfy an interface records a `failed` event, starts
 no run, and still advances `next_fire_at`/`last_fired_at` normally rather than
 wedging the schedule slot.
 
+Every public run object for a new trigger start includes a
+`trigger: {id, created_by, created_by_username}` receipt with the trigger ID
+and its stored creator fields. This applies to manual, webhook, scheduled
+and internal starts, including nested run objects in fire results, run
+controls and approval decisions. Direct runs and historical runs without
+recorded provenance omit `trigger`. The receipt is readable with `read`
+and is separate from business input, worker payloads and completion webhooks.
+Trigger runs are attributed internally to `system:trigger` for requester
+exclusion, regardless of who created or fired the trigger.
+
 ## 12. Audit
 
 ```bash
 curl -sS "$BASE_URL/api/audit?limit=100"
 ```
 
-Each entry contains `action`, `actor`, `resource_type`, `resource_id`, `details`,
-and `created_at`. Authenticated requests use the username; explicit loopback
-development and background work may use `local`. There is no audit deletion
+Each JSON entry contains `id`, `action`, `actor`, `resource_type`, `resource_id`, `details`,
+`created_at`, `prev_hash` and `row_hash`. Account-authenticated requests use
+the username. The configured legacy bearer uses `legacy`. Headerless dev
+bypass and default background work use `local`. There is no audit deletion
 endpoint (append-only by design).
+
+Approval audits key on the approval ID. Atlas commits `approval.admin_override`
+with the successful decision and records `run_id`, `node_key`, `caller_user_id`,
+`decision` and the trimmed `reason`. Every eligibility or invalid-reason
+denial writes `approval.decision_denied` with the same identifying fields,
+omitting the reason. Invalid-reason denials add `error: "invalid_override_reason"`.
+The attempted or committed `decision` is `approved`, `rejected` or `chosen`.
 
 For compliance hand-off, `from`/`to` (inclusive ISO 8601 date or timestamp) bound
 the entries and `format=csv` exports them as CSV — same conventions as
@@ -1060,6 +1222,16 @@ the entries and `format=csv` exports them as CSV — same conventions as
 curl -sS -H 'Authorization: Bearer <token>' \
   "$BASE_URL/api/audit?from=2026-06-01&to=2026-06-30&format=csv"
 ```
+
+`GET /api/audit/verify` requires `audit.read` (admin or auditor) and checks the complete log
+in ascending ID order. It returns HTTP 200 with `{ok, count, head_id, head_hash, first_bad_id}`.
+`count` counts the stored rows and the head fields describe the latest stored row, even if
+`ok` is false. Both head fields are null for an empty log. `head_hash` is also null if
+the stored hash is unreadable as text. `first_bad_id` is null for a valid chain. After a
+middle deletion it identifies the first surviving row with a broken link.
+
+The existing CSV format is unsigned. For canonical encoding, the signed JSON export and
+the limits of checking the local chain, see [Audit chain](../concepts-en.md#16-audit-chain).
 
 `GET /api/metrics` returns aggregate operational counters for dashboards and
 Fleet scraping — counts by state for workers/jobs/workflow runs, definition/
@@ -1265,6 +1437,8 @@ event to the URL this workflow would really use, right now, and answers
 Atlas's own words. It writes no delivery row — the ledger stays an answer to
 "did a real reminder go out" — and the body carries `test: true` so a receiver
 can decline to page anyone. An unconfigured webhook URL is the only 400; every other failure — including a missing `ATLAS_SECRET_KEY` and an off-allowlist host — is a 200 with `ok: false` carrying the reason.
+Each reported probe outcome writes one `workflow.approval_webhook_tested` audit row with
+the caller and the boolean `details.ok`.
 
 A runnable reference receiver — signature verification, deduplication, and routing, in
 stdlib Python — ships at `poc/approval_reminder_receiver.py`. Start there rather than from
@@ -1308,9 +1482,52 @@ written against it today keeps working, because v1 promises:
 The same declaration in machine shape — a named `ApprovalOverdueEvent` schema
 with an example — lives under `webhooks:` in [openapi.yaml](openapi.yaml).
 
+### approval_unstaffed contract v1
+
+A new restricted approval with no eligible account stays pending and
+parks the run at `waiting_for_human`. Atlas records an approval-keyed
+`approval.unstaffed` audit and an `approval_unstaffed` run event, each with
+`{approval_id, run_id, node_key, cause, reason}`. An authorized admin can
+override or an authorized operator can cancel the run.
+
+When the outbound service is available and a URL is configured, Atlas
+creates one delivery with the park transaction and dispatches it
+immediately. The live definition's `policy.approval_webhook_url` takes
+precedence over `ATLAS_APPROVAL_WEBHOOK_URL`, and the resolved URL is kept
+for retries. The existing outbound allowlist and pinned target resolution
+apply. A blocked URL gets a ledger row marked `blocked`. Without a URL or
+outbound service, only the audit and run event record the unstaffed signal.
+This alert needs no threshold and consumes no overdue reminder level.
+The webhook test still sends an `approval_overdue` probe.
+
+The signed v1 body has `event: "approval_unstaffed"`, `delivery_id`,
+`signed_at`, `cause`, `reason`, `approval: {id, label, reason, created_at}`
+and `run: {id, node_key, workflow_definition_id, workflow_name}`.
+For valid selectors that resolve to nobody after requester exclusion,
+`cause` is `empty_eligible_set` and the top-level `reason` is null.
+For structurally invalid stored selectors, `cause` is
+`invalid_gate_approvers` and `reason` is `invalid_shape` or
+`role_cannot_decide` in the same precedence as selector validation. An
+explicit boolean `exclude_requester: true` in an object still applies.
+The nested `approval.reason` is authored gate text. The event carries no
+selector values, account or eligibility IDs, override rationale,
+credentials, recipients, run input, artifacts or callback URL.
+
+Rules for the signed wire bytes, fast acknowledgement and bounded retries
+are the same as for reminders. The stable ID
+`dlv_apr_<approval_id>_unstaffed` deduplicates a logical alert across
+automatic and manual retries. Use `event` to distinguish it from reminders
+and run completion. V1 permits additive fields, and a breaking change uses
+a new event name such as `approval_unstaffed.v2`. An un-updated receiver
+acknowledges with HTTP 204 and drops the event. The updated Atlas Notify
+routes it through level-1 targets and fallback. The
+`ApprovalUnstaffedEvent` schema is referenced from `webhooks:` in
+[openapi.yaml](openapi.yaml), and the delivery API exposes the stored event
+payload with send-time stamps added on dispatch.
+
 ## 15. OpenAPI 3.1
 
-[openapi.yaml](openapi.yaml) defines 63 paths and 83 operations, including
+[openapi.yaml](openapi.yaml) defines 64 paths and 84 operations, including
 security schemes, parameters, request bodies, response wrappers, and schema
 references. It can drive Swagger UI, Redoc, code generation, or contract tests.
 

@@ -1,5 +1,7 @@
 # Workflow Engine Coding Plan
 
+> Superseded for current status by [docs/status-en.md](../status-en.md) / [status-th.md](../status-th.md).
+
 This is the implementation checklist to finish everything in
 `docs/plans/workflow-engine-plan.md` from the current workflow MVP.
 

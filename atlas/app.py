@@ -23,11 +23,14 @@ from . import __version__
 from .auth import LoginRateLimiter
 from .config import Config
 from .db import (
+    APPROVAL_DECIDER_ROLES,
     ARTIFACT_KINDS,
     RUN_TERMINAL_STATES,
     WORKER_SYNC_MODES,
     WORKFLOW_STATUSES,
+    ApprovalNotEligible,
     Database,
+    InvalidOverrideReason,
     WorkflowVersionConflict,
     new_id,
     now_iso,
@@ -47,12 +50,15 @@ from .workflows import (
     WORKFLOW_EXECUTION_MODES,
     WORKFLOW_POLICY_LIMITS,
     WORKFLOW_TRIGGER_TYPES,
+    InvalidGateApprovers,
     WorkflowNotRunnable,
     WorkflowRunner,
     WorkflowTriggerService,
     _string_list,
     _worker_matches_role,
+    approval_webhook_url,
     next_fire_at_for_trigger,
+    validate_gate_approvers,
     validate_workflow_graph,
     workflow_graph_warnings,
     validate_workflow_default_reply,
@@ -140,11 +146,14 @@ _CALLBACK_READ_SLOTS = 8
 _SSE_HEARTBEAT_SECONDS = 15.0
 _SSE_RETRY_MILLISECONDS = 3000
 ROLE_PERMISSIONS = {
-    "admin": frozenset({"read", "audit.read", "jobs.run", "workflows.run", "approvals.decide", "workflows.manage", "workers.poll", "resources.manage", "admin", "deliveries.read"}),
-    "operator": frozenset({"read", "jobs.run", "workflows.run", "approvals.decide", "workflows.manage", "workers.poll", "resources.manage", "deliveries.read"}),
+    "admin": frozenset({"read", "audit.read", "jobs.run", "workflows.run", "workflows.manage", "workers.poll", "resources.manage", "admin", "deliveries.read"}),
+    "operator": frozenset({"read", "jobs.run", "workflows.run", "workflows.manage", "workers.poll", "resources.manage", "deliveries.read"}),
     "viewer": frozenset({"read"}),
     "auditor": frozenset({"read", "audit.read", "deliveries.read"}),
+    "approver": frozenset({"read"}),
 }
+for _role in APPROVAL_DECIDER_ROLES:
+    ROLE_PERMISSIONS[_role] |= frozenset({"approvals.decide"})
 _LIMIT_CAP = 10000
 
 
@@ -216,7 +225,8 @@ class AtlasRuntime:
             ),
         )
         self.workflows = WorkflowRunner(
-            self.db, self.jobs, outbound_allowlist=config.outbound_allowlist, outbound_service=self.outbound
+            self.db, self.jobs, outbound_allowlist=config.outbound_allowlist, outbound_service=self.outbound,
+            approval_webhook_default=config.approval_webhook_url,
         )
         self.triggers = WorkflowTriggerService(
             self.db,
@@ -251,13 +261,17 @@ class AtlasRuntime:
         # OB-1 restart recovery: no delivery-attempt thread survives a restart either. Off the
         # main thread since a large backlog of stuck/missing deliveries could otherwise block
         # server startup for as long as their retry loops take.
-        threading.Thread(target=self.outbound.reconcile, name="atlas-outbound-reconcile", daemon=True).start()
+        self._outbound_stop = threading.Event()
+        self._outbound_thread = threading.Thread(
+            target=self.outbound.reconcile, args=(self._outbound_stop,), name="atlas-outbound-reconcile", daemon=True,
+        )
+        self._outbound_thread.start()
 
     def close(self) -> None:
-        """Stop this runtime's perpetual background threads (today: the callback reaper).
-        Checks MUST call this before their TemporaryDirectory exits — a reaper sweep firing
-        mid-rmtree re-creates the SQLite file and fails teardown ("Directory not empty")."""
+        """Stop startup outbound reconciliation and the callback reaper before DB teardown."""
+        self._outbound_stop.set()
         self.jobs.stop_callback_reaper()
+        self._outbound_thread.join(timeout=10)
 
 
 class AtlasHttpServer(ThreadingHTTPServer):
@@ -380,8 +394,13 @@ class AtlasHandler(BaseHTTPRequestHandler):
                     self._close_if_request_body_unread()
                     self._json({"error": "forbidden"}, HTTPStatus.FORBIDDEN)
                     return
+                query = parse_qs(parsed.query)
+                if parts == ["api", "approvals"] and method == "GET":
+                    eligible = parse_qs(parsed.query, keep_blank_values=True).get("eligible")
+                    if eligible is not None:
+                        query["eligible"] = eligible
                 with self.server.runtime.db.as_actor(self.auth_identity["username"]):
-                    self._handle_api(method, path, parse_qs(parsed.query))
+                    self._handle_api(method, path, query)
                 return
             if not self.server.runtime.config.serve_ui:
                 self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
@@ -392,6 +411,15 @@ class AtlasHandler(BaseHTTPRequestHandler):
             # 409 with {"error": "workflow_not_runnable", "reason": ..., "status": ...}.
             self._close_if_request_body_unread()
             self._json(exc.payload, HTTPStatus.CONFLICT)
+        except InvalidGateApprovers as exc:
+            self._close_if_request_body_unread()
+            self._json(exc.payload, HTTPStatus.BAD_REQUEST)
+        except ApprovalNotEligible:
+            self._close_if_request_body_unread()
+            self._json({"error": "approval_not_eligible"}, HTTPStatus.FORBIDDEN)
+        except InvalidOverrideReason:
+            self._close_if_request_body_unread()
+            self._json({"error": "invalid_override_reason"}, HTTPStatus.BAD_REQUEST)
         except (WorkflowVersionConflict, RunNotAcceptingFiles) as exc:
             self._close_if_request_body_unread()
             self._json({"error": str(exc)}, HTTPStatus.CONFLICT)
@@ -747,7 +775,7 @@ class AtlasHandler(BaseHTTPRequestHandler):
                 # name defaults to "Untitled workflow"). Do NOT require it — that would break
                 # the published additive contract. The AI-draft path still requires name via
                 # _validate_workflow_draft, matching the stricter ai-draft schema.
-                warnings = _validate_workflow_payload(runtime, payload)
+                warnings = _validate_workflow_payload(runtime, payload, gate_status=payload.get("status") or "draft")
                 workflow = runtime.db.create_workflow_definition(payload)
                 self._json({"workflow": workflow, "warnings": warnings}, HTTPStatus.CREATED)
                 return
@@ -766,6 +794,7 @@ class AtlasHandler(BaseHTTPRequestHandler):
                 self._read_json(),
                 secret_key=runtime.config.secret_key,
                 require_signature=runtime.config.require_signed_packs,
+                identity=self.auth_identity,
             )
             self._json(result, HTTPStatus.CREATED)
             return
@@ -799,7 +828,11 @@ class AtlasHandler(BaseHTTPRequestHandler):
                     validation_payload["default_reply"] = payload["default_reply"]
                 if "interface" in payload:
                     validation_payload["interface"] = payload["interface"]
-                warnings = _validate_workflow_payload(runtime, validation_payload)
+                status = payload.get("status", workflow["status"])
+                demotion = set(payload) <= {"status", "expected_version"} and payload.get("status") in ("draft", "disabled")
+                warnings = _validate_workflow_payload(
+                    runtime, validation_payload, gate_status=status, skip_gate_approvers=demotion,
+                )
                 _validate_workflow_metadata(payload)
                 if "interface" not in payload:
                     # interface omitted: preserves the stored value, but if graph is
@@ -845,14 +878,15 @@ class AtlasHandler(BaseHTTPRequestHandler):
             workflow = runtime.db.get_workflow_definition(parts[2])
             if not workflow:
                 raise FileNotFoundError()
-            policy = workflow.get("policy") or {}
-            url = policy.get("approval_webhook_url") or runtime.config.approval_webhook_url
+            url = approval_webhook_url(workflow, runtime.config.approval_webhook_url)
             if not url:
                 raise ValueError(
                     "no approval webhook is configured; set policy.approval_webhook_url on this "
                     "workflow or ATLAS_APPROVAL_WEBHOOK_URL on the server"
                 )
-            self._json({"test": runtime.outbound.test_approval_webhook(str(url))})
+            result = runtime.outbound.test_approval_webhook(str(url))
+            runtime.db.audit("workflow.approval_webhook_tested", "workflow_definition", workflow["id"], {"ok": result["ok"]})
+            self._json({"test": result})
             return
 
         if len(parts) == 4 and parts[:2] == ["api", "workflows"] and parts[3] == "explain" and method == "POST":
@@ -911,6 +945,7 @@ class AtlasHandler(BaseHTTPRequestHandler):
                     expected_workflow_version=payload.get("expected_workflow_version"),
                     hold=hold,
                     execution_mode=execution_mode,
+                    identity=self.auth_identity,
                 )
                 self._json({"run": run}, HTTPStatus.ACCEPTED)
                 return
@@ -1038,24 +1073,31 @@ class AtlasHandler(BaseHTTPRequestHandler):
                 return
 
         if parts == ["api", "approvals"] and method == "GET":
+            eligible = query.get("eligible")
+            if eligible is not None and eligible != ["me"]:
+                self._json({"error": "invalid_eligible_filter"}, HTTPStatus.BAD_REQUEST)
+                return
             limit = _parse_limit(query)
             state = query.get("state", [""])[0] or None
             run_id = query.get("run_id", [""])[0] or None
-            self._json({"approvals": runtime.db.list_approvals(limit, state, run_id)})
+            self._json({"approvals": runtime.db.list_approvals(
+                limit, state, run_id, eligible_identity=self.auth_identity if eligible else None,
+            )})
             return
 
         if len(parts) == 4 and parts[:2] == ["api", "approvals"] and method == "POST":
             if parts[3] == "approve":
-                self._json(runtime.workflows.approve_approval(parts[2]), HTTPStatus.ACCEPTED)
+                self._json(runtime.workflows.approve_approval(
+                    parts[2], identity=self.auth_identity, read_body=self._read_json,
+                ), HTTPStatus.ACCEPTED)
                 return
             if parts[3] == "reject":
-                self._json(runtime.workflows.reject_approval(parts[2]))
+                self._json(runtime.workflows.reject_approval(parts[2], identity=self.auth_identity, read_body=self._read_json))
                 return
             if parts[3] == "choose":
-                choice = self._read_json().get("choice")
-                if not isinstance(choice, str) or not choice:
-                    raise ValueError("choice is required")
-                self._json(runtime.workflows.choose_approval(parts[2], choice), HTTPStatus.ACCEPTED)
+                self._json(runtime.workflows.choose_approval(
+                    parts[2], identity=self.auth_identity, read_body=self._read_json,
+                ), HTTPStatus.ACCEPTED)
                 return
 
         if parts == ["api", "workflow-triggers"]:
@@ -1067,7 +1109,7 @@ class AtlasHandler(BaseHTTPRequestHandler):
             if method == "POST":
                 payload = self._read_json()
                 _prepare_workflow_trigger(runtime, payload)
-                trigger = runtime.db.create_workflow_trigger(payload)
+                trigger = runtime.db.create_workflow_trigger(payload, identity=self.auth_identity)
                 self._json({"trigger": trigger}, HTTPStatus.CREATED)
                 return
 
@@ -1114,6 +1156,10 @@ class AtlasHandler(BaseHTTPRequestHandler):
                     raise FileNotFoundError()
                 self._json({"deleted": True})
                 return
+
+        if parts == ["api", "audit", "verify"] and method == "GET":
+            self._json(runtime.db.verify_audit_chain())
+            return
 
         if parts == ["api", "audit"] and method == "GET":
             limit = _parse_limit(query)
@@ -1548,15 +1594,22 @@ class AtlasHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 
     def _is_authorized(self) -> bool:
-        runtime = self.server.runtime
         self.auth_identity: dict[str, Any] = {}
-        if runtime.config.enable_loopback_without_token and self.client_address[0] in {"127.0.0.1", "::1"}:
-            self.auth_identity = {"id": None, "username": "local", "role": "admin", "status": "active", "token_id": None}
-            return True
-        authorization = self.headers.get("Authorization") or ""
-        bearer_token = authorization[7:] if authorization.startswith("Bearer ") else None
-        raw_token = bearer_token
-        if not raw_token:
+        runtime = self.server.runtime
+        bypass = runtime.config.enable_loopback_without_token and self.client_address[0] in {"127.0.0.1", "::1"}
+        if bypass:
+            authorizations = self.headers.get_all("Authorization")
+            if authorizations is None:
+                self.auth_identity = {"id": None, "username": "local", "role": "admin", "status": "active", "token_id": None}
+                return True
+            if len(authorizations) != 1:
+                return False
+            authorization = authorizations[0]
+        else:
+            authorization = self.headers.get("Authorization") or ""
+
+        raw_token = authorization[7:] if authorization.startswith("Bearer ") else None
+        if not raw_token and not bypass:
             # The ?token= query fallback exists ONLY for browser EventSource, which cannot set
             # an Authorization header — and is restricted to the SSE event streams so a
             # long-lived token can't be placed in (and logged from) arbitrary request URLs.
@@ -1565,8 +1618,10 @@ class AtlasHandler(BaseHTTPRequestHandler):
                 raw_token = parse_qs(parsed.query).get("token", [None])[0]
         if not raw_token:
             return False
-        legacy_token = runtime.config.api_token
-        if legacy_token and hmac.compare_digest(raw_token, legacy_token):
+        legacy_match = _compare_legacy_token(raw_token, runtime.config.api_token)
+        if legacy_match is None:
+            return False
+        if legacy_match:
             self.auth_identity = {"id": None, "username": "legacy", "role": "admin", "status": "active", "token_id": None}
             return True
         identity = runtime.db.authenticate_api_token(raw_token)
@@ -1576,10 +1631,18 @@ class AtlasHandler(BaseHTTPRequestHandler):
         return True
 
 
+def _compare_legacy_token(raw_token: str, legacy_token: str | None) -> bool | None:
+    """Return None for an uncomparable credential, even without a legacy token configured."""
+    try:
+        return hmac.compare_digest(raw_token, legacy_token or "")
+    except TypeError:
+        return None
+
+
 def _required_permission(method: str, parts: list[str]) -> str:
     if parts[:2] in (["api", "users"], ["api", "tokens"]):
         return "admin"
-    if parts == ["api", "audit"]:
+    if parts[:2] == ["api", "audit"]:
         return "audit.read"
     if parts == ["api", "usage"]:
         return "audit.read"
@@ -1689,7 +1752,10 @@ def _with_graph_warnings(workflow: dict[str, Any]) -> dict[str, Any]:
     return {**workflow, "warnings": workflow_graph_warnings(workflow.get("graph") or {})}
 
 
-def _validate_workflow_payload(runtime: AtlasRuntime, payload: dict[str, Any], require_name: bool = False) -> list[str]:
+def _validate_workflow_payload(
+    runtime: AtlasRuntime, payload: dict[str, Any], require_name: bool = False, *,
+    gate_status: str = "active", skip_gate_approvers: bool = False,
+) -> list[str]:
     if require_name and (not isinstance(payload.get("name"), str) or not payload["name"].strip()):
         # The schema requires name (minLength 1). Without this the server silently persists
         # a missing name as "Untitled workflow", disagreeing with any schema-conformant client.
@@ -1699,6 +1765,9 @@ def _validate_workflow_payload(runtime: AtlasRuntime, payload: dict[str, Any], r
     graph = payload["graph"]
     policy = payload.get("policy") or {}
     validate_workflow_graph(graph, policy)
+    if not skip_gate_approvers and any(node.get("type") == "human_gate" and "approvers" in node for node in graph["nodes"]):
+        active = gate_status == "active"
+        validate_gate_approvers(graph["nodes"], runtime.db.list_users(), require_known=active, require_active=active)
     validate_workflow_references(runtime.db, graph, policy)
     _validate_workflow_policy(policy)
     _validate_workflow_draft_triggers(payload.get("triggers") or [])
@@ -2086,6 +2155,7 @@ def _builder_context(runtime: AtlasRuntime) -> dict[str, Any]:
         "workers": [_public_worker(worker) for worker in workers],
         "workspaces": runtime.db.list_workspaces(),
         "available_roles": available_roles,
+        "atlas_deciding_roles": sorted(APPROVAL_DECIDER_ROLES),
         # The keys of node_types / condition_types below must equal WORKFLOW_NODE_TYPES /
         # WORKFLOW_CONDITION_TYPES in atlas/workflows.py. They stay hand-written here because
         # each entry carries bespoke per-type contract prose, and scripts/check_workflow_api.py
@@ -2107,7 +2177,12 @@ def _builder_context(runtime: AtlasRuntime) -> dict[str, Any]:
                 "rules": ["quorum mode requires quorum: a positive integer"],
             },
             "human_gate": {
-                "fields": ["id", "label", "reason", "choices"],
+                "fields": ["id", "label", "reason", "choices", "approvers"],
+                "approvers": {
+                    "users": ["username_from_request"],
+                    "roles": ["approver"],
+                    "exclude_requester": False,
+                },
                 # The nested shapes below exist because listing bare field names proved not
                 # enough: real builder models guessed choices as plain strings and were
                 # rejected by deterministic validation ("choice requires id").
@@ -2115,6 +2190,9 @@ def _builder_context(runtime: AtlasRuntime) -> dict[str, Any]:
                 "rules": [
                     "choices is a non-empty list of objects; every choice needs a non-empty unique id and a non-empty label",
                     "every edge leaving a human_gate that declares choices must use a human_selected condition whose choice is one of the declared choice ids",
+                    "approvers is optional; if present it must have at least one user or role and no other keys",
+                    "users and roles are optional arrays with unique items; use exact usernames without surrounding whitespace and only roles from atlas_deciding_roles",
+                    "prefer selecting Atlas roles; use usernames only when explicitly supplied by the user",
                 ],
             },
         },

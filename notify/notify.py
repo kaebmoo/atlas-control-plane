@@ -254,6 +254,20 @@ def compose(body: dict[str, Any]) -> tuple[str, str]:
     Atlas back, which is exactly why it needs no Atlas credential. (Lifted from the POC.)"""
     approval = body.get("approval") or {}
     run = body.get("run") or {}
+    if body.get("event") == "approval_unstaffed":
+        subject = f"Approval unstaffed — {run.get('workflow_name') or 'workflow'}"
+        diagnosis = ("No eligible approver matched when the gate opened."
+                     if body.get("cause") == "empty_eligible_set"
+                     else f"The gate's approver configuration is invalid ({body.get('reason')}).")
+        return subject, "\n".join([
+            f"{approval.get('label') or 'An approval'} is waiting for human review.",
+            diagnosis,
+            f"Gate: {run.get('node_key')}",
+            f"Approval: {approval.get('id')}",
+            f"Run: {run.get('id')}",
+            f"Gate reason: {approval.get('reason') or '—'}",
+            "An authorized admin can record an override with a reason, or an operator can cancel the run.",
+        ])
     level = int(approval.get("level") or 1)
     age_days = round(float(approval.get("age_hours") or 0) / 24, 1)
     verb = "Reminder" if level == 1 else "ESCALATION"
@@ -334,7 +348,8 @@ class Notifier:
     def handle(self, body: dict[str, Any]) -> None:
         """Runs AFTER the 2xx response, on the request thread — a slow or dead channel
         can never make Atlas count a failed attempt."""
-        if body.get("event") != "approval_overdue":
+        event = body.get("event")
+        if event not in ("approval_overdue", "approval_unstaffed"):
             # Run-completion deliveries land here too if the same URL serves both, and
             # Atlas may add event names (contract: additive by NEW event name) — ignoring
             # the unrecognised is correct, a 4xx would dead-letter them.
@@ -345,15 +360,15 @@ class Notifier:
             return
         delivery_id = str(body.get("delivery_id") or "")
         if not delivery_id:
-            LOGGER.warning("approval_overdue without delivery_id ignored")
+            LOGGER.warning("%s without delivery_id ignored", event)
             return
-        if not self.store.claim(delivery_id, "approval_overdue"):
+        if not self.store.claim(delivery_id, event):
             LOGGER.info("duplicate delivery %s ignored", _one_line(delivery_id))
             return
         approval = body.get("approval") or {}
         run = body.get("run") or {}
         node_key = str(run.get("node_key") or "")
-        level = int(approval.get("level") or 1)
+        level = 1 if event == "approval_unstaffed" else int(approval.get("level") or 1)
         targets = targets_for(self.config, node_key, level)
         if not targets:
             LOGGER.warning("no route and no fallback for node_key %s level %d — delivery %s dropped",

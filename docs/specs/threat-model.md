@@ -26,12 +26,99 @@ trigger that re-opens it.
 - **No built-in TLS.** A reverse proxy terminates TLS and may add request limits; Atlas binds
   loopback/private by default.
 
+## Audit chain integrity
+
+Atlas writes an unkeyed SHA-256 chain in the same transaction as each audit row.
+The chain needs no key custody or rotation. Local verification detects modifications,
+deletions or reordering that leave the chain internally inconsistent.
+`GET /api/audit/verify` requires `audit.read` and reports the current head. The signed
+audit export also carries the head and uses HMAC-SHA256 with `ATLAS_SECRET_KEY`. A holder
+of that shared key can also sign an export.
+
+A consistent rewrite of the unkeyed chain passes local verification. To detect a
+rewrite of covered rows, the operator must compare the hash at the original head ID
+with a trusted head recorded earlier outside the database. A missing row at that ID
+also indicates a mismatch. Truncation or consistent rewriting of a tail that no
+recorded head covers is undetectable. [Audit chain](../concepts-en.md#16-audit-chain)
+
+## Restart recovery
+
+Startup parks runs with interrupted worker or manager attempts in `recovery_required`,
+including paused runs. Atlas commits the node outcome, its events and outgoing
+edges, and any updates to the queue and counters together. A paused run with only
+queued work stays paused. Recovery commits the interrupted attempt markers,
+recovery record, workflow event, and audit row together. An explicit
+`retry_interrupted` resume creates a new job and can repeat remote side effects.
+A pending callback can still report the original job's outcome. Cancelling the
+run requests cancellation of any still-active job linked to an interrupted attempt.
+The gate exercises both sides of the checkpoint in
+`scripts/check_workflows.py::check_terminal_checkpoint_recovery` and cancellation
+in `scripts/check_workflows.py::check_cancel_interrupted_callback`.
+
+With stop-on-first-failure, plain resume retries any visit recorded as failed while
+the run was paused. That includes a failed job, rejected output or manager decision
+from a successful job, and a job wait timeout where Atlas only attempts to cancel
+the old job, which may still be running. Continue-on-failure records the failure and
+advances the queue. If the checkpoint write rolls back, Atlas tries to mark the
+attempt failed separately and fails the run from running or paused.
+
+Startup also recovers missing completion deliveries for completed webhook runs.
+The scan recognizes completion rows, including manual deliveries, by their SQL
+NULL payload. An event delivery leaves completion eligible for reconciliation.
+Normal signing and destination checks apply to the recovered delivery, and
+recipients can deduplicate retries by delivery ID.
+
+## Gate approvers (G1, ADR 0003)
+
+[ADR 0003](../adr/0003-human-gate-approvers.md) adds per-gate decision authority.
+Verified by `scripts/check_gate_approvers.py`.
+
+- **Trusted inputs.** Atlas account IDs, current account status and decision permission,
+  internal requester attribution (`workflow_runs.created_by`) and the eligibility snapshot
+  stored with each approval. Eligibility is fixed per gate visit and re-checked against the
+  live account inside the decision transaction.
+- **What exclusion does and does not attest.** `exclude_requester` removes the identified
+  requesting account. It does not attest the person behind a relay or shared credential, a
+  trigger creator, the workflow author, or a separate admin. Trigger-started runs are
+  attributed to `system:trigger`, so no person is excluded on them.
+- **Override.** An active admin outside the snapshot decides only with explicit
+  `override: true` and a mandatory reason. The excluded requester can never override. Valid
+  reasons are non-secret operator-supplied audit text and stay in the chained audit only.
+- **ID-less identities.** `local` and `legacy` cannot decide a restricted approval, even
+  with override fields. Both keep today's authorization on gates without `approvers`.
+- **Denied attempts are evidence (accepted risk, owner decision 2026-12-01).** Every
+  eligibility refusal and invalid override reason appends `approval.decision_denied` with no
+  rate limit or deduplication, so an authenticated, identified caller can grow the audit
+  log with repeated denied attempts. G2's limit on un-anchored history still applies.
+- **Bypass limits.** With `ATLAS_LOOPBACK_NO_AUTH` enabled, a headerless loopback caller is
+  `local` admin; it can create a real admin account and use it to override a restricted
+  gate, subject to requester exclusion and the override checks, with audit. With no CORS
+  allow-list `Access-Control-Allow-Origin` is `*`, so any page in the developer's browser
+  has that headerless path; this access predates G1. Under the bypass, restricted gates and
+  the 401 for a failed header serve attribution and UX and are **not** a security boundary
+  against loopback callers. The restricted-decision guarantee (GM-17) holds in production
+  with the bypass off, including behind a co-located BFF or reverse proxy.
+- **D2.** A bearer or selected event-stream query token that cannot be compared with the
+  configured legacy token (for example non-ASCII) gets the existing 401 in every bypass
+  mode, replacing a 500 that echoed the exception text.
+- **Visibility.** Instance-wide readers see decision receipts (`decided_by`,
+  `decided_by_username`, `decided_via`) and a trigger's creation-time creator. The run
+  requester, the eligibility snapshot and the excluded requester are never returned.
+  Authors with validation access can learn whether a named account exists.
+- **Unstaffed signal.** An empty snapshot parks the gate, pending, and sends one
+  `approval_unstaffed` alert over the already configured signed outbound channel, under the
+  existing allowlist and receiver trust. Its ledger proves delivery attempts and receiver
+  acknowledgement, not that a human was notified. Structurally invalid selectors are
+  recorded by reason code only, never by content.
+- **Out of G1.** Gate expiry, automatic decisions, artifact read ACLs, independent proof of
+  a person's identity, per-tool approval, and reminder routing to named approvers.
+
 ## Trust boundaries
 
 | Actor | Trust | Enforcement |
 |---|---|---|
 | **HTTP API callers** | Authenticated + RBAC | per-user **API token = SHA-256 of a 256-bit random token** (high-entropy, so no KDF needed); **passwords = PBKDF2-HMAC-SHA256, 600k iters**; dashboard sessions have immutable `purpose=session`, 8-hour default expiry, expiry enforcement on header and SSE query auth, and a five-session cap that revokes only oldest excess sessions; admin-issued `purpose=api` tokens may be explicitly non-expiring or carry a future expiry; login is pre-PBKDF2 rate-limited by normalized username + direct TCP peer IP (bounded in-memory 5/min + 60-second cooldown, `429`/`Retry-After`, intentionally no `X-Forwarded-For` trust, and process restart resets the short window); role→permission map; `?token=` only on SSE streams; secrets never returned or audited |
-| **Loopback / `ATLAS_LOOPBACK_NO_AUTH`** | Full admin (dev only) | off by default; documented admin bypass |
+| **Loopback / `ATLAS_LOOPBACK_NO_AUTH`** | Full admin for a headerless loopback request (dev only) | Off by default and applied only to socket peers `127.0.0.1`/`::1`. Since G1 a presented bearer is authenticated first: a valid account bearer keeps its own role, a valid `ATLAS_API_TOKEN` is the ID-less `legacy` admin, and any present `Authorization` header that fails authentication (empty, non-Bearer, duplicate, unknown, expired, revoked, disabled or deleted account) returns 401 instead of falling back to `local`. An absent header is ID-less `local` admin, also on an event stream with a query token. See [Gate approvers](#gate-approvers-g1-adr-0003). |
 | **Operators (CLI / BYOK / fleet)** | **Trusted** | `python -m atlas.byok`, `atlas.admin`, fleet provisioning are operator-run; no untrusted HTTP path reaches them. Fleet secret writes hold a **cross-process `flock`** across the read-modify-write (concurrent-safe). The **BYOK env-file write has no cross-process lock** (atomic temp+replace only — a crash can't truncate, but two concurrent writers can lose an update) → run `atlas.byok` **serially** per env file. |
 | **thClaws workers** | **Semi-trusted** | SSE output is bounded — chunked-read **stream deadline** (`ATLAS_MAX_STREAM_SECONDS`), **output cap** (`ATLAS_MAX_JOB_OUTPUT_BYTES`), per-event buffer cap; tokens encrypted at rest; `base_url` scheme restricted to http(s); **tool/skill event payloads are never persisted** — `input`/`output` are projected to structural metadata (`{id, name, status, *_bytes, *_sha256}`) before storage, since a payload can carry a BYOK key Atlas cannot detect (truncation is not redaction) |
 | **Worker callbacks (T3): `POST /api/worker-callbacks/{job_id}`** | Semi-trusted inbound surface — **the one documented pre-auth exception** to "all `/api/*` behind `_is_authorized()`" | The route is dispatched in `_dispatch` BEFORE the generic auth gate because thClaws delivers with the per-dispatch HMAC `api_key`, not a user token (routing it through `_is_authorized()` would 401 legitimate deliveries). Compensating controls, in order: **body-size cap checked from Content-Length before any byte is read** (4 MiB, connection closed on reject); **constant-time HMAC-SHA256 verification** of the signed token (keyed by `ATLAS_SECRET_KEY`, binds job id + expiry — cross-job replay and expiry tampering break the signature; expiry covers the callback deadline + the worker's 3-attempt retry envelope + skew margin); token **never logged or stored** (byte-scan checked); **idempotent apply** via an atomic non-terminal→terminal transition, so duplicate delivery / callback-vs-reaper races converge to one terminal state and replays after terminal are `200` no-ops; unverified requests get `401` and touch nothing — with a durable `job.callback_rejected` audit row **only when the job id is real AND at most once per job per window, check-and-reserved under a lock, failing CLOSED when the tracking cache saturates** (concurrent rejections and >cap job-id rotation both stay bounded — durable rows ≤ cap per window, so even a compromised worker cannot grow the DB/WAL); the whole apply (terminal state + text + events + audit + usage) is **one transaction**, so a mid-apply crash preserves the worker's retry as recovery; all writes audit as the **`system:worker-callback`** actor; jobs that never call back are bounded by the **reaper** (`ATLAS_CALLBACK_TIMEOUT_SECONDS`), which waits the deadline PLUS the retry-envelope grace so a worker's still-valid retry near the deadline is never terminal-ized out from under it; both directions of the exchange are time-and-size bounded — the dispatch-side ACK read (64 KiB + wall-clock deadline) and the inbound callback body read (per-recv socket timeout + wall-clock deadline + a global read-slot bound, both a stalled read and a full read-slot table answered with a RETRYABLE 503 so a transient stall never abandons a real delivery, so a token-holding worker cannot pin handler threads with one slow body or many parallel ones) — the dispatch-side error-body read is likewise bounded in BOTH bytes (64 KiB) and wall-clock time (a chunked read under a deadline, so a slow-drip error body can't pin the thread), and the dispatch socket timeout is capped at the ACK deadline — and only a contract-conforming 202 ACK (status `accepted`, echoed run id) is recorded as a dispatch — a non-202 2xx fails fast, a mismatched ACK stays pending and never binds a session from the untrusted echo; a delivered payload whose `run_id` mismatches the URL's job is a 400 that touches nothing; the terminal payload stores tool **names/counters only** (same no-payload rule as streamed tool events); the callback route closes the connection on every pre-body-read rejection so an unread declared body can't desync a keep-alive/proxy connection; a protocol-level ACK/error-body failure (IncompleteRead/BadStatusLine, an HTTPException not an OSError) is caught everywhere it can occur — treated as AMBIGUOUS for the dispatch ACK — the run may be executing, so the job stays callback-pending rather than failing and discarding a real result; the read-slot bound is held through the ENTIRE read+parse+apply, not just the read, so concurrent PROCESSING (JSON decode, token scans, DB work) is bounded, not just reading; the callback token is a live credential, so a single `_redact_token` helper scrubs it from EVERY worker-controlled persisted field (ACK session_id, summary, tool names, error message) — a session_id carrying the token is skipped, not bound; the replay-recovery handoff claim is serialized (one-writer-per-DB, like `claim_trigger_dedupe`) AND the child has a deterministic id derived from the source, so neither concurrent duplicate callbacks nor a crash between child creation and the link can spawn a second child (the deterministic id flows only through a private keyword arg, never a request-body `id`, so it can't be pre-occupied to hijack the linkage); a callback `run_id` must be a nonempty string exactly equal to the URL job id. Enforced by `scripts/check_async_jobs.py` (mutation-locked: carve-out removal, skipped verification, dropped caps, dropped envelope, non-atomic/split-transaction apply, 5xx-as-definitive, unconditional rejection audit all turn the gate red). |

@@ -38,6 +38,10 @@
 
 - [Changelog](../CHANGELOG.md) — notable changes by release, following Keep a
   Changelog and Semantic Versioning
+- [Atlas Status (English)](status-en.md) — shipped capabilities, guarantee limits,
+  and product positioning
+- [สถานะ Atlas (ไทย)](status-th.md) — ความสามารถที่ใช้งานได้ ขอบเขตการรับประกัน
+  และตำแหน่งของผลิตภัณฑ์
 - [Concepts & Reference (EN)](concepts-en.md) · [นิยามและอ้างอิง (ไทย)](concepts-th.md)
   — นิยามทุกตัวที่ระบบใช้จริง: node type, join mode, condition, artifact kind, policy,
   trigger, state ฯลฯ
@@ -63,6 +67,15 @@
   — the optional, nullable input/output contract: bounded JSON-Schema-compatible
   profile, business-input projection, possible-not-guaranteed outputs, direct-run
   version pin, run snapshots, pack behavior, and every deferred item.
+- [ADR 0003 — Human gate approvers](adr/0003-human-gate-approvers.md)
+  — proposed approver role, per-gate eligibility snapshots, requester exclusion,
+  and audited overrides.
+- [ADR 0004 — Gate-required workers](adr/0004-gate-required-workers.md)
+  — proposed worker registry flag, structural graph guard, and enforcement before
+  file push and job dispatch.
+- [ADR 0005 — SSO/OIDC](adr/0005-sso-oidc.md)
+  — proposed Atlas-owned authorization-code flow, account linking, and the provider
+  decisions required before implementation.
 
 ## ปฏิบัติการ / Operations
 
@@ -105,6 +118,8 @@
   endpoint/auth matrix, SSE events, sync busy semantics, and per-worker sync gate
 - [Threat Model & Deployment Assumptions](specs/threat-model.md) — trust boundaries, accepted
   residual risks (owner + re-open trigger), and the definition-of-done stop criterion
+- [Governance Guarantee Matrix](specs/guarantee-matrix.md) — governance claims, enforcement
+  levels, gate evidence, and explicit limits
 - [Low-findings backlog](specs/backlog.md) — Low items that do not block sign-off (DoD #7),
   each with an owner and a promote-to-work trigger
 - [Workflow Definition JSON Schema](specs/workflow-definition.schema.json)
@@ -148,6 +163,10 @@
   sidecar ที่ operate ได้จริง (SQLite dedup + SMTP + Telegram + JSON routes); artifact
   เดียวใช้ทั้ง managed และ BYO; รายการที่ตั้งใจเลื่อน (LINE, calendar, routing UI)
   อยู่ในตาราง Deferred ของแผนนี้
+- [Governance Proof Plan](plans/governance-proof-plan.md) — ทำให้ข้ออ้างด้านการกำกับ
+  "พิสูจน์ได้": guarantee matrix + หลักฐาน (E1/E2), audit log แบบ tamper-evident (G2),
+  ผู้อนุมัติประจำ gate (G1) และ gate-required workers (G4) หลัง ADR, รวม GUI ไว้ที่
+  flow-designer (U0–U3); G3 (SSO) และ U5 รอการตัดสินใจ; DoD + check ต่อ stage
 
 ## Prompt files
 
@@ -169,6 +188,10 @@
   D5/D6 ต้องให้คนยืนยันก่อนรัน
 - [AI Draft Contract Hardening — Spin Prompts](prompts/ai-draft-contract-hardening-spin-prompts.md)
   — prompt ต่อ stage สำหรับ D2b-1→D2b-5 พร้อมวินัยเรื่อง live test ที่เสียเงินจริง
+- [Governance Proof — Spin Prompts](prompts/governance-proof-spin-prompts.md) —
+  kickoff prompts + Shared Preamble + prompt ต่อ stage สำหรับ S0→E1→S1→G2→ADR→G1→G4→E2→
+  U0→U1→U2→U3→W (สอง repo: Atlas + flow-designer); G1/G4 ต้องรอ ADR `Accepted`,
+  G3/U5 ต้องให้คนยืนยันก่อนรัน
 
 ## โครงสร้าง
 
@@ -176,7 +199,11 @@
 docs/
 ├── README.md
 ├── adr/
-│   └── 0001-multi-tenancy-silo-vs-pooled.md
+│   ├── 0001-multi-tenancy-silo-vs-pooled.md
+│   ├── 0002-workflow-interface-contract.md
+│   ├── 0003-human-gate-approvers.md
+│   ├── 0004-gate-required-workers.md
+│   └── 0005-sso-oidc.md
 ├── guides/
 │   ├── web-user-guide-th.md
 │   ├── web-user-guide-en.md
@@ -196,13 +223,15 @@ docs/
 │   ├── ga-completion-plan.md
 │   ├── input-adapter-return-path-plan.md
 │   ├── ai-draft-authoring-plan.md
-│   └── atlas-notify-plan.md
+│   ├── atlas-notify-plan.md
+│   └── governance-proof-plan.md
 ├── prompts/
 │   ├── workflow-engine-spin-prompts.md
 │   ├── sovereign-platform-spin-prompts.md
 │   ├── ga-completion-spin-prompts.md
 │   ├── input-adapter-return-path-spin-prompts.md
-│   └── ai-draft-authoring-spin-prompts.md
+│   ├── ai-draft-authoring-spin-prompts.md
+│   └── governance-proof-spin-prompts.md
 ├── specs/
 │   ├── api-reference-th.md
 │   ├── api-reference-en.md
@@ -210,6 +239,7 @@ docs/
 │   ├── pack-format.md
 │   ├── input-adapter-contract.md
 │   ├── thclaws-worker-contract.md
+│   ├── guarantee-matrix.md
 │   ├── workflow-visual-builder-spec-th.md
 │   ├── workflow-visual-builder-spec-en.md
 │   ├── workflow-definition.schema.json
@@ -220,6 +250,8 @@ docs/
 │   └── thclaws-capabilities-contract-idea.md
 ├── concepts-en.md
 ├── concepts-th.md
+├── status-en.md
+├── status-th.md
 ├── architecture.md
 ├── workflow-patterns.md
 ├── thclaws-capability-matrix.md

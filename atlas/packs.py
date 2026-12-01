@@ -10,6 +10,7 @@ from .db import ROLES, WORKFLOW_STATUSES, Database
 from .workflow_interface import validate_interface
 from .workflows import (
     next_fire_at_for_trigger,
+    validate_gate_approvers,
     validate_workflow_graph,
     validate_workflow_policy,
     validate_workflow_references,
@@ -53,7 +54,7 @@ def verify_pack_signature(bundle: dict[str, Any], secret_key: str | None) -> boo
     return hmac.compare_digest(value, _pack_signature(bundle, secret_key))
 
 
-def validate_pack(bundle: Any) -> dict[str, Any]:
+def validate_pack(bundle: Any, *, db: Database | None = None) -> dict[str, Any]:
     """Validate a pack bundle. Returns it unchanged; raises ValueError with a clear
     message on any problem (bad graph/edge/role/trigger included)."""
     if not isinstance(bundle, dict):
@@ -69,6 +70,7 @@ def validate_pack(bundle: Any) -> dict[str, Any]:
     workflows = bundle.get("workflows")
     if not isinstance(workflows, list) or not workflows:
         raise ValueError("pack requires a non-empty workflows list")
+    directory = db.list_users() if db is not None else None
     for index, workflow in enumerate(workflows):
         if not isinstance(workflow, dict):
             raise ValueError(f"pack workflow at index {index} must be an object")
@@ -87,10 +89,14 @@ def validate_pack(bundle: Any) -> dict[str, Any]:
             )
         # Run the real engine validators — never a bypass. Policy caps too, so an
         # imported pack cannot exceed limits the workflow API would reject.
-        validate_workflow_graph(workflow.get("graph") or {}, workflow.get("policy"))
+        graph = workflow.get("graph") or {}
+        validate_workflow_graph(graph, workflow.get("policy"))
+        validate_gate_approvers(
+            graph["nodes"], directory, require_known=True, require_active=status in (None, "active"),
+        )
         validate_workflow_policy(workflow.get("policy"))
         # Optional per-workflow interface (docs/adr/0002): a no-op when absent/null.
-        validate_interface(workflow.get("interface"), workflow.get("graph") or {})
+        validate_interface(workflow.get("interface"), graph)
 
     roles = bundle.get("roles", [])
     if not isinstance(roles, list):
@@ -132,6 +138,8 @@ def import_pack(
     bundle: dict[str, Any],
     secret_key: str | None = None,
     require_signature: bool = False,
+    *,
+    identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate then create the bundle's workflow definitions + triggers, reusing the
     existing db writers. Returns the created definitions and triggers.
@@ -139,7 +147,7 @@ def import_pack(
     Signature policy: if the bundle carries a signature it MUST verify against
     secret_key (a tampered or unverifiable signed pack is rejected). An unsigned pack is
     accepted unless require_signature is set. See docs/specs/pack-format.md."""
-    validate_pack(bundle)
+    validate_pack(bundle, db=db)
     _validate_pack_references(db, bundle)
     if bundle.get("signature") is not None:
         if not verify_pack_signature(bundle, secret_key):
@@ -176,7 +184,7 @@ def import_pack(
             # Mirror the trigger API: compute the first fire time so schedule triggers
             # actually become due (None for non-schedule types).
             trigger_payload["next_fire_at"] = next_fire_at_for_trigger(trigger_payload)
-            triggers.append(db.create_workflow_trigger(trigger_payload))
+            triggers.append(db.create_workflow_trigger(trigger_payload, identity=identity))
     except Exception:
         # Atomic import: undo anything already written so a failed import never leaves a
         # partial pack (orphan workflows/triggers) behind.

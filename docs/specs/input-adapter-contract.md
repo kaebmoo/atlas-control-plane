@@ -20,7 +20,8 @@ metering are enforced — independent of the channel.
 `scripts/check_input_adapter.py`; OB-1 (the signed return path that consumes `_meta.reply`) is
 verified by `scripts/check_outbound.py`. Both are tracked in
 [Input Adapter & Return Path Plan](../plans/input-adapter-return-path-plan.md). The
-`approval_overdue` contract-v1 declaration (§7.1) is guarded by `scripts/check_docs.py`.
+`approval_overdue` and `approval_unstaffed` contract-v1 declarations (§7.1) are guarded by
+`scripts/check_docs.py`.
 
 ## 1. The boundary
 
@@ -173,10 +174,11 @@ retries, failure isolation, `deliveries` table + API) are in the
 ### 7.1 Body discrimination
 
 The `X-Atlas-Signature` channel now carries more than one body shape. Every signed body has
-`delivery_id` and `signed_at`. A body with an **`event`** key is an event body — today only
+`delivery_id` and `signed_at`. A body with an **`event`** key is an event body:
 `event: "approval_overdue"` (D2c-2), whose fields are documented under *Approval SLA reminders*
-in the [API reference](api-reference-en.md); it carries `approval` and `run` objects rather
-than a top-level `run_id`. A body **without** `event` is the run-completion shape above. A
+in the [API reference](api-reference-en.md), and `event: "approval_unstaffed"` (G1), sent once
+when a restricted human gate opens with no eligible approver. Both carry `approval` and `run`
+objects rather than a top-level `run_id`. A body **without** `event` is the run-completion shape above. A
 receiver that assumes `run_id` exists will mis-route an approval reminder, so branch on `event`
 first and ignore anything unrecognised — Atlas may add further event bodies on this channel.
 
@@ -185,6 +187,14 @@ Event bodies are versioned by their event name, not by a version field.
 *approval_overdue contract v1* in the [API reference](api-reference-en.md) — and an
 incompatible revision would arrive as a new event name (`approval_overdue.v2`), never as a
 mutation of v1. Branch-on-`event` receivers are therefore untouched by future versions.
+
+`approval_unstaffed` is its own **contract v1**, declared under *approval_unstaffed contract v1*
+in the [API reference](api-reference-en.md) with the same additive-only rule (an incompatible
+revision would be `approval_unstaffed.v2`). It adds top-level `cause`
+(`empty_eligible_set` | `invalid_gate_approvers`) and `reason` (null, `invalid_shape` or
+`role_cannot_decide`), uses the deterministic delivery ID `dlv_apr_{approval_id}_unstaffed`, and
+never contains selector content, usernames or eligibility IDs. A receiver that predates it
+acknowledges with 204 and drops it, as the rule above requires.
 
 ## 8. Examples
 

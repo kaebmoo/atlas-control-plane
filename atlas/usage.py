@@ -15,6 +15,7 @@ from .db import Database, atomic_write_text, now_iso
 
 
 USAGE_EXPORT_SCHEMA = "atlas.usage.v1"
+AUDIT_EXPORT_SCHEMA = "atlas.audit.v1"
 USAGE_CSV_FIELDS = (
     "id",
     "idempotency_key",
@@ -155,6 +156,25 @@ def create_signed_usage_export(
         "totals": summarize_usage(events),
         "usage": events,
     }
+    return _signed_export(payload, secret_key)
+
+
+def create_signed_audit_export(db: Database, secret_key: str) -> dict[str, Any]:
+    if not secret_key:
+        raise ValueError("ATLAS_SECRET_KEY is required to sign an audit export")
+    report, rows = db.audit_export_snapshot()
+    if not report["ok"]:
+        raise ValueError(f"audit chain is broken at row {report['first_bad_id']}")
+    return _signed_export({
+        "schema": AUDIT_EXPORT_SCHEMA,
+        "generated_at": now_iso(),
+        "head_id": report["head_id"],
+        "head_hash": report["head_hash"],
+        "audit": rows,
+    }, secret_key)
+
+
+def _signed_export(payload: dict[str, Any], secret_key: str) -> dict[str, Any]:
     return {
         "algorithm": "HMAC-SHA256",
         "payload": payload,
@@ -163,11 +183,19 @@ def create_signed_usage_export(
 
 
 def verify_signed_usage_export(export: dict[str, Any], secret_key: str) -> bool:
+    return _verify_signed_export(export, secret_key, USAGE_EXPORT_SCHEMA)
+
+
+def verify_signed_audit_export(export: dict[str, Any], secret_key: str) -> bool:
+    return _verify_signed_export(export, secret_key, AUDIT_EXPORT_SCHEMA)
+
+
+def _verify_signed_export(export: dict[str, Any], secret_key: str, schema: str) -> bool:
     if not secret_key or export.get("algorithm") != "HMAC-SHA256":
         return False
     payload = export.get("payload")
     signature = export.get("signature")
-    if not isinstance(payload, dict) or payload.get("schema") != USAGE_EXPORT_SCHEMA or not isinstance(signature, str):
+    if not isinstance(payload, dict) or payload.get("schema") != schema or not isinstance(signature, str) or not signature.isascii():
         return False
     return hmac.compare_digest(signature, _signature(payload, secret_key))
 
@@ -179,18 +207,33 @@ def write_signed_usage_export(
     from_at: str | None = None,
     to_at: str | None = None,
 ) -> dict[str, Any]:
-    export = create_signed_usage_export(db, secret_key, from_at, to_at)
+    return _write_signed_export(path, create_signed_usage_export(db, secret_key, from_at, to_at))
+
+
+def write_signed_audit_export(db: Database, path: Path, secret_key: str) -> dict[str, Any]:
+    return _write_signed_export(path, create_signed_audit_export(db, secret_key))
+
+
+def _write_signed_export(path: Path, export: dict[str, Any]) -> dict[str, Any]:
     # Atomic: re-exporting to the same path must never truncate a prior signed export on crash.
     atomic_write_text(path, json.dumps(export, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n")
     return export
 
 
 def verify_signed_usage_export_file(path: Path, secret_key: str) -> bool:
+    return _verify_signed_export_file(path, secret_key, USAGE_EXPORT_SCHEMA)
+
+
+def verify_signed_audit_export_file(path: Path, secret_key: str) -> bool:
+    return _verify_signed_export_file(path, secret_key, AUDIT_EXPORT_SCHEMA)
+
+
+def _verify_signed_export_file(path: Path, secret_key: str, schema: str) -> bool:
     try:
         export = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return False
-    return isinstance(export, dict) and verify_signed_usage_export(export, secret_key)
+    return isinstance(export, dict) and _verify_signed_export(export, secret_key, schema)
 
 
 def _signature(payload: dict[str, Any], secret_key: str) -> str:
@@ -248,7 +291,7 @@ def _parse_timestamp(value: str) -> datetime:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Export or verify signed Atlas usage files")
+    parser = argparse.ArgumentParser(description="Export or verify signed Atlas usage and audit files")
     subparsers = parser.add_subparsers(dest="command", required=True)
     export_parser = subparsers.add_parser("export", help="write a signed usage JSON file")
     export_parser.add_argument("output", type=Path)
@@ -257,6 +300,11 @@ def main(argv: list[str] | None = None) -> None:
     export_parser.add_argument("--to", dest="to_at")
     verify_parser = subparsers.add_parser("verify", help="verify a signed usage JSON file")
     verify_parser.add_argument("input", type=Path)
+    audit_export_parser = subparsers.add_parser("audit-export", help="write a signed audit JSON file")
+    audit_export_parser.add_argument("output", type=Path)
+    audit_export_parser.add_argument("--db", type=Path)
+    audit_verify_parser = subparsers.add_parser("audit-verify", help="verify a signed audit JSON file offline")
+    audit_verify_parser.add_argument("input", type=Path)
     args = parser.parse_args(argv)
 
     config = Config.from_env()
@@ -266,6 +314,22 @@ def main(argv: list[str] | None = None) -> None:
         db = Database((args.db or config.db_path).resolve(), secret_key=config.secret_key)
         write_signed_usage_export(db, args.output.resolve(), config.secret_key, args.from_at, args.to_at)
         print(args.output.resolve())
+        return
+    if args.command == "audit-export":
+        db_path = (args.db or config.db_path).resolve()
+        if not db_path.is_file():
+            raise SystemExit("Atlas database file does not exist")
+        db = Database(db_path, secret_key=config.secret_key)
+        try:
+            write_signed_audit_export(db, args.output.resolve(), config.secret_key)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        print(args.output.resolve())
+        return
+    if args.command == "audit-verify":
+        if not verify_signed_audit_export_file(args.input.resolve(), config.secret_key):
+            raise SystemExit("audit export signature is invalid")
+        print("audit export signature is valid")
         return
     if not verify_signed_usage_export_file(args.input.resolve(), config.secret_key):
         raise SystemExit("usage export signature is invalid")

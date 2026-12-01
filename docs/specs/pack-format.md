@@ -63,7 +63,12 @@ A bundle is rejected (`400`, clear error message) unless **all** hold:
   cycles-need-a-guard — exactly the same rules as `POST /api/workflows`).
 - each workflow `status` is omitted/`null` (defaults to `active`) or exactly `draft`,
   `active`, or `disabled`; other values including `""`, `false`, and `0` are rejected.
-- every entry in `roles` is one of `admin`, `operator`, `viewer`, `auditor`.
+- every entry in `roles` is one of `admin`, `operator`, `viewer`, `auditor`, `approver`.
+- a `human_gate` node's optional `approvers` selector passes the same structural rules as
+  `POST /api/workflows`. On import, every named user must also resolve to an account that
+  can decide approvals, and must be active when the workflow imports as `active`
+  (including an omitted status). Failures return the typed
+  `{error: "invalid_gate_approvers", node_key, reason}` before anything is written.
 - every trigger's `workflow` index points at an existing workflow and its `type` passes
   `validate_workflow_trigger_payload`.
 - each workflow's optional `interface` (see [ADR 0002](../adr/0002-workflow-interface-contract.md))

@@ -66,6 +66,20 @@ receiver logs it without paging anyone.
 | `ATLAS_NOTIFY_CONFIG` | or `--config` | Path to the JSON config |
 | `ATLAS_NOTIFY_DB` | no (default `data/notify.sqlite`) | Durable dedup + outcome store |
 
+## Unstaffed gates (`approval_unstaffed`)
+
+Since G1 (ADR 0003) Atlas also sends `approval_unstaffed` on the same signed channel: one
+alert when a human gate with `approvers` opens and nobody is eligible to decide it
+(`cause: "empty_eligible_set"`), or its stored approver configuration is structurally
+invalid (`cause: "invalid_gate_approvers"`, `reason: "invalid_shape" | "role_cannot_decide"`).
+The sidecar verifies the signature, deduplicates on `delivery_id`
+(`dlv_apr_{approval_id}_unstaffed`), and routes a distinct message — gate, approval and run
+IDs plus how to recover (an admin override with a reason, or cancelling the run) — through
+the **level-1** reminder targets for that node, with the usual fallback. There is no
+overdue age or threshold in this message. Routing to the named approvers is not part of
+G1. A sidecar that predates this event answers 204 and drops it, so upgrade the sidecar to
+have a human notified; the existing delivery retry endpoint can resend the alert afterwards.
+
 ## What it records
 
 Every handled delivery gets one row in the SQLite store: `delivery_id` (the dedup key —

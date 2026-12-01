@@ -22,11 +22,14 @@ import re
 import subprocess
 import sys
 from datetime import UTC, datetime
+from itertools import zip_longest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 DOCS = ROOT / "docs"
+STATUS_FILES = ("status-en.md", "status-th.md")
+GUARANTEE_ID = r"GM-[0-9]+"
 
 from atlas.db import ARTIFACT_CLASSIFICATIONS  # noqa: E402
 from atlas.workflows import next_fire_at_for_trigger  # noqa: E402
@@ -311,6 +314,89 @@ def _heading_levels(markdown: str) -> list[str]:
     return re.findall(r"(?m)^(#{1,6})(?=\s)", re.sub(r"```.*?```", "", markdown, flags=re.S))
 
 
+def _read_status_files() -> tuple[dict[str, str], list[str]]:
+    status = {}
+    problems = []
+    for name in STATUS_FILES:
+        try:
+            status[name] = (DOCS / name).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            problems.append(f"docs/{name} is missing")
+    return status, problems
+
+
+def check_status_heading_parity() -> list[str]:
+    status, problems = _read_status_files()
+    if problems:
+        return problems
+    en_levels, th_levels = (_heading_levels(status[name]) for name in STATUS_FILES)
+    if en_levels != th_levels:
+        return [f"status EN/TH heading-level sequences diverge (EN {en_levels}, TH {th_levels})"]
+    return []
+
+
+def check_status_section_numbers() -> list[str]:
+    status, missing = _read_status_files()
+    if missing:
+        return []  # Missing files are reported by the heading parity check.
+    problems = []
+    sequences = []
+    for name in STATUS_FILES:
+        markdown = re.sub(r"```.*?```", "", status[name], flags=re.S)
+        numbers = [int(number) for number in re.findall(r"(?m)^##[ \t]+([0-9]+)\b", markdown)]
+        sequences.append(numbers)
+        expected = list(range(1, len(numbers) + 1))
+        if numbers != expected:
+            problems.append(f"{name}: section numbers {numbers} must be {expected}")
+    en_numbers, th_numbers = sequences
+    if en_numbers != th_numbers:
+        problems.append(f"status EN/TH section numbers diverge (EN {en_numbers}, TH {th_numbers})")
+    return problems
+
+
+def _guarantee_matrix_row_ids() -> set[str]:
+    matrix = (DOCS / "specs" / "guarantee-matrix.md").read_text(encoding="utf-8")
+    return set(re.findall(rf"(?m)^\|[ \t]*({GUARANTEE_ID})[ \t]*\|", matrix))
+
+
+def _cited_guarantee_ids(markdown: str) -> list[str]:
+    return re.findall(rf"\b{GUARANTEE_ID}\b", markdown)
+
+
+def check_status_guarantee_ids() -> list[str]:
+    status, problems = _read_status_files()
+    if problems:
+        return problems
+    row_ids = _guarantee_matrix_row_ids()
+    citations = []
+    for name, markdown in status.items():
+        cited_ids = _cited_guarantee_ids(markdown)
+        citations.append(cited_ids)
+        if not cited_ids:
+            problems.append(f"{name} cites no guarantee matrix IDs")
+        for unknown in sorted(set(cited_ids) - row_ids):
+            problems.append(f"{name} cites {unknown}, which is not a guarantee-matrix row ID")
+    en_ids, th_ids = citations
+    for position, (en_id, th_id) in enumerate(zip_longest(en_ids, th_ids, fillvalue="missing"), 1):
+        if en_id != th_id:
+            problems.append(f"status EN/TH guarantee IDs diverge at position {position} (EN {en_id}, TH {th_id})")
+            break
+    return problems
+
+
+def check_status_guarantee_coverage() -> list[str]:
+    status, missing = _read_status_files()
+    if missing:
+        return []  # Missing files are reported by the guarantee ID check.
+    row_ids = _guarantee_matrix_row_ids()
+    problems = []
+    for name, markdown in status.items():
+        uncited = sorted(row_ids - set(_cited_guarantee_ids(markdown)))
+        if uncited:
+            problems.append(f"{name} does not cite guarantee-matrix row IDs: {', '.join(uncited)}")
+    return problems
+
+
 def check_approval_overdue_contract() -> list[str]:
     """The approval_overdue contract-v1 declaration must not silently vanish.
 
@@ -345,6 +431,20 @@ def check_approval_overdue_contract() -> list[str]:
     return problems
 
 
+def check_approval_unstaffed_openapi() -> list[str]:
+    """Pin the new webhook and its schema independently of the overdue v1 contract."""
+    spec = (DOCS / "specs" / "openapi.yaml").read_text(encoding="utf-8")
+    webhooks = spec.partition("\nwebhooks:\n")[2].partition("\ncomponents:\n")[0]
+    problems = []
+    if not ("  approvalUnstaffed:\n" in webhooks and "    ApprovalUnstaffedEvent:\n" in spec
+            and "'#/components/schemas/ApprovalUnstaffedEvent'" in webhooks):
+        problems.append("openapi.yaml lost the approval_unstaffed webhook or ApprovalUnstaffedEvent schema")
+    for name in ("api-reference-en.md", "api-reference-th.md", "input-adapter-contract.md"):
+        if "approval_unstaffed.v2" not in (DOCS / "specs" / name).read_text(encoding="utf-8"):
+            problems.append(f"{name} lost the approval_unstaffed contract-v1 marker")
+    return problems
+
+
 def main() -> None:
     tracked = _tracked_files()
     problems = (
@@ -356,6 +456,11 @@ def main() -> None:
         + check_workflow_examples_validate()
         + check_openapi_counts()
         + check_approval_overdue_contract()
+        + check_approval_unstaffed_openapi()
+        + check_status_heading_parity()
+        + check_status_section_numbers()
+        + check_status_guarantee_ids()
+        + check_status_guarantee_coverage()
     )
     if problems:
         print("docs check FAILED:")

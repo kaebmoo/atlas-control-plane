@@ -23,7 +23,9 @@ Examples (Atlas local, loopback no-auth):
   python3 poc/try_ai_draft.py --prompt "..." --create # custom prompt, save result for flow-designer
 
 Auth: pass --token or set ATLAS_API_TOKEN. Not needed when Atlas runs with
-ATLAS_LOOPBACK_NO_AUTH=true and you call 127.0.0.1.
+ATLAS_LOOPBACK_NO_AUTH=true and you call 127.0.0.1 — but a token you DO send must be
+valid: under the bypass a stale token (or a proxy's non-Atlas Authorization header) gets
+401 instead of falling back to the local admin. Unset it or pass a valid one.
 """
 
 from __future__ import annotations

@@ -27,6 +27,7 @@ literals the API accepts and the engine checks — all taken from the source cod
 13. [Human gates & approvals](#13-human-gates--approvals)
 14. [Usage metering](#14-usage-metering)
 15. [Fleet, packs, BYOK & health](#15-fleet-packs-byok--health)
+16. [Audit chain](#16-audit-chain)
 
 ---
 
@@ -51,6 +52,31 @@ Atlas persists in SQLite.
 | **trigger / trigger event** | Automation source and its dedupe/run history |
 | **audit log** | Operator and system actions |
 | **usage event** | Idempotent raw usage record for one terminal job or workflow run |
+
+### Accounts and loopback access
+
+Atlas checks a selected bearer against `ATLAS_API_TOKEN` before checking
+per-account tokens. A legacy match uses the ID-less `legacy` admin.
+Valid account bearers keep the account's current role, including on loopback.
+The `approver` role has instance-wide ordinary `read` and
+`approvals.decide`, with no execution or workflow management permissions.
+
+Under N1, `ATLAS_LOOPBACK_NO_AUTH=true` applies only to socket peers
+`127.0.0.1` and `::1`. Only a request with no `Authorization` header
+uses ID-less `local` admin, even if it has a query token. Empty, non-Bearer,
+malformed, duplicate or otherwise failing headers get HTTP 401. RBAC
+still applies after authentication. Outside the bypass, a non-empty
+`Bearer ` header takes precedence over the first parsed query token,
+which is eligible only on GET requests whose path ends in `/events`.
+Under D2, an uncomparable credential such as a non-ASCII bearer or a
+selected non-ASCII query token gets HTTP 401 `{"error":"unauthorized"}`
+in every mode.
+
+The bypass defaults to off. With it enabled and CORS left at its wildcard
+default, pages in the developer's browser can make headerless admin requests.
+A `local` admin can create a real admin account and use the restricted-gate
+override path. The restricted decision guarantee assumes production with
+the bypass off, including behind a same-host proxy or BFF.
 
 ---
 
@@ -94,9 +120,9 @@ callback job that never reports back is failed by a reaper after
 `ATLAS_CALLBACK_TIMEOUT_SECONDS`. An Atlas restart does **not** fail
 callback-pending jobs — they are still running remotely and finish via their
 late callback (or the reaper) — unlike stream jobs, whose connection dies with
-the restart. Workflow runs are unchanged: a run interrupted mid-node still
-parks as `recovery_required` (the recovery entry marks the node's job
-`callback_pending`, and its result still lands on the job row).
+the restart. A workflow run interrupted mid-node moves to `recovery_required`,
+including when the run was paused. The recovery entry marks the node's job
+`callback_pending`, and its result still lands on the job row.
 Details: [API reference §6](specs/api-reference-en.md).
 
 ---
@@ -106,16 +132,20 @@ Details: [API reference §6](specs/api-reference-en.md).
 | State | Meaning |
 | --- | --- |
 | `running` | Executing nodes |
-| `paused` | Paused by an operator; resume continues without repeating done nodes |
+| `paused` | Paused by an operator or created on hold. After restart, a run with no interrupted worker or manager attempt stays paused |
 | `waiting_for_human` | Blocked on a human gate |
-| `recovery_required` | Atlas restarted mid-run; interrupted nodes need manual retry |
+| `recovery_required` | Restart recovery needs explicit retry authorization, including when a paused run had an in-flight worker or manager node |
 | `succeeded` | All reachable nodes finished |
 | `failed` | A node failed or a guard tripped |
 | `cancelled` | Cancelled by an operator |
 
-After a restart, interrupted worker/manager nodes are **not** retried
-automatically — use **Retry interrupted** only after reviewing duplicate
-side-effect risk. A run lifecycle diagram is in the
+After a restart, use **Retry interrupted** to authorize a new job for an
+interrupted worker or manager node after reviewing the risk of duplicate side
+effects. A finished job still counts as interrupted if the workflow attempt
+is still marked running for an incomplete node. Atlas commits a successful
+node attempt, its outgoing edges and events, and its queue advance together.
+A paused run with no interrupted attempts stays paused and resumes from the
+saved queue. A run lifecycle diagram is in the
 [web guide §7](guides/web-user-guide-en.md#7-monitor-workflow-operations).
 
 ---
@@ -171,6 +201,7 @@ Pauses for a person. Creates no job.
 | `label` | Button/title shown to the operator |
 | `reason` | Why approval is needed |
 | `choices` | For a choice gate: list of `{id, label}` |
+| `approvers` | Optional username/role selectors and requester exclusion for a restricted gate |
 
 See [§13](#13-human-gates--approvals).
 
@@ -526,6 +557,11 @@ unguarded self-triggering to prevent infinite loops.
 Trigger events progress through `received` → `started`, or `ignored` (e.g.
 duplicate `dedupe_key`) or `failed`.
 
+Trigger records preserve the creator's account ID and username at creation.
+New trigger-started runs carry a `trigger` receipt with that attribution.
+All trigger starts use a system requester, so no account is excluded as
+requester solely by creating or firing a trigger.
+
 API examples are in [Workflow Examples](workflow-examples.md).
 
 ---
@@ -545,6 +581,25 @@ gate can be decided **once**.
 Approval state literals: `pending` → `approved` | `rejected` | `chosen` (a
 choice-gate decision; the picked id is stored in `selected_choice`) |
 `cancelled` (set on any still-`pending` approval when the run is cancelled).
+
+Omit `approvers` for legacy authorization by role. A configured gate
+resolves `users` and `roles` to active accounts with decision permission
+and saves their IDs for each visit. `exclude_requester: true` excludes
+the identified direct requester, including from admin override. Atlas
+rechecks account activity and decision permission at decision time. An
+out-of-set active admin can override with explicit opt-in and a valid reason.
+ID-less identities can decide legacy approvals. Approver decisions and
+admin overrides use the API until Flow Designer U1. The embedded console
+stays read-only for the approver role.
+
+An empty snapshot, including one forced by structurally invalid stored
+selectors, leaves a restricted approval pending for an authorized override
+or run cancellation. Atlas records an audit and run event and, if the
+outbound service and URL are configured, immediately creates a signed
+`approval_unstaffed` alert. Decisions expose the account ID, decision-time
+username and `decided_via` method. The override reason stays in the audit.
+See the [API reference](specs/api-reference-en.md#10-approvals) for the
+selector, inbox and decision contracts.
 
 A still-`pending` approval ages. Each threshold in `policy.approval_overdue_hours`
 (or the deployment default `ATLAS_APPROVAL_OVERDUE_HOURS`) fires exactly one signed
@@ -597,3 +652,33 @@ this section is the one-paragraph definition.
   [Managed Inference Gateway](specs/managed-inference.md) readiness note.
 - **Health (`/healthz`)** — an unauthenticated liveness endpoint returning status +
   version; Fleet polls it to provision and track instances.
+
+## 16. Audit chain
+
+Atlas links audit rows in ascending `id` order and computes each hash in the transaction
+that inserts the row. Migration backfills hashes for existing rows in the same order.
+
+`row_hash` is the lowercase hexadecimal SHA-256 digest of the ASCII `prev_hash` followed
+by the UTF-8 bytes of a compact JSON array with fields in this order:
+`[id, action, actor, resource_type, resource_id, details, created_at]`.
+Use Python's `json.dumps(fields, ensure_ascii=True, separators=(",", ":"))` encoding.
+Encode the integer ID as a decimal string and every other field as its stored string
+(SQL NULL becomes JSON `null`, distinct from `""`). The `details` element contains the
+original stored TEXT with all its whitespace and escaping. The first `prev_hash` is 64
+ASCII zeroes.
+
+`GET /api/audit/verify` and `python3 -m atlas.admin audit-verify` check local consistency and
+report the current head. The admin command exits nonzero on a broken chain. A signed export
+contains the entire verified chain in ID order, the stored `details` strings, and the head
+ID and hash from that same snapshot. Set `ATLAS_SECRET_KEY` in the environment to sign and
+verify the export with HMAC-SHA256:
+
+```bash
+python3 -m atlas.usage audit-export audit.json
+python3 -m atlas.usage audit-verify audit.json
+```
+
+The chain itself is unkeyed. Comparing against a previously recorded head at its original
+ID detects modification, deletion or reordering of any covered row. Verification cannot
+detect truncation or rewriting of a tail that was never anchored. Off-box head recording
+is a follow-up. [Threat model](specs/threat-model.md#audit-chain-integrity)

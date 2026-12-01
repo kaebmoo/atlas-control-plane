@@ -118,10 +118,13 @@ internal trigger fan-out already happens) and add delivery as a failure-isolated
 - **Restart:** no delivery-attempt thread survives a restart (same as workflow runs and jobs).
   `AtlasRuntime.__init__` runs `OutboundService.reconcile()` in a background thread, keyed off
   the deliveries/runs tables directly (not a capped run scan): **every** `pending` delivery is
-  resumed regardless of run age, and **every** completed run that asked for webhook delivery but
-  has no delivery row (a crash before the row was written) gets one created and attempted. This
-  is distinct from the worker-job rule ("never auto-retry an interrupted worker job") —
-  deliveries are Atlas-side idempotent notifications, not worker side effects.
+  resumed regardless of run age. For a completed run that requested a webhook,
+  startup also tries to create and send a completion delivery lost before
+  insertion. The scan joins on run ID and a SQL NULL `deliveries.payload`,
+  which identifies completion rows. Event rows such as `approval_overdue`
+  carry a frozen payload, so a run with only a reminder row still gets its
+  completion delivery. The deterministic completion ID lets receivers
+  deduplicate retries and lets repeated reconciliation reuse the same row.
 - **Endpoints (additive, RBAC-guarded):**
   `GET /api/deliveries?run_id=&status=` (operator/auditor);
   `POST /api/deliveries/{id}/retry` (operator; bounded);

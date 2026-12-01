@@ -21,9 +21,12 @@ together into practical multi-agent workflows.
 
 ## Current Status
 
+See [Atlas status (English)](docs/status-en.md) and [Atlas status (Thai)](docs/status-th.md)
+for shipped capabilities, guarantee limits, and the roles of the product GUI and embedded console.
+
 Atlas currently supports:
 
-- Per-instance users, admin/operator/viewer/auditor RBAC, per-user API tokens,
+- Per-instance users, admin/operator/viewer/auditor/approver RBAC, per-user API tokens,
   dashboard login/logout, and authenticated audit actors.
 - Authenticated encryption for worker tokens when `ATLAS_SECRET_KEY` is set.
 - Idempotent per-job and per-workflow-run usage metering, admin/auditor JSON/CSV
@@ -668,6 +671,7 @@ Internal event triggers are fired by Atlas and cannot be fired manually.
 - `POST /api/workflow-triggers/{id}/fire`
 - `GET /api/workflow-triggers/{id}/events`
 - `GET /api/audit`
+- `GET /api/audit/verify` (admin/auditor only)
 - `GET /api/usage?from=&to=&format=json|csv` (admin/auditor only)
 - `GET /api/metrics` (aggregate operational counters; any authenticated role)
 - `GET /api/deliveries?run_id=&status=` (list outbound deliveries; operator/auditor)
@@ -754,7 +758,7 @@ python3 -m atlas.admin create-admin admin
 ```
 
 Atlas stores only password and API-token hashes. Roles are `admin`, `operator`,
-`viewer`, and `auditor`. Use `python3 -m atlas.admin --help` for user and token
+`viewer`, `auditor`, and `approver` (read plus approval decisions only). Use `python3 -m atlas.admin --help` for user and token
 management commands.
 
 `ATLAS_API_TOKEN`, when set, remains accepted as a legacy bootstrap admin token.
@@ -797,10 +801,14 @@ ATLAS_SECRET_KEY='<secret>' python3 -m atlas.usage export usage-2026-06.json \
   --from 2026-06-01 --to 2026-06-30
 
 ATLAS_SECRET_KEY='<secret>' python3 -m atlas.usage verify usage-2026-06.json
+
+ATLAS_SECRET_KEY='<secret>' python3 -m atlas.usage audit-export audit.json
+
+ATLAS_SECRET_KEY='<secret>' python3 -m atlas.usage audit-verify audit.json
 ```
 
-`--db /path/to/atlas.sqlite` overrides `ATLAS_DB` for export. Atlas emits raw
-usage/CDR source data only; Atlas does not rate usage or issue invoices.
+`--db /path/to/atlas.sqlite` overrides `ATLAS_DB` for both export commands. Atlas
+emits raw usage/CDR source data only; Atlas does not rate usage or issue invoices.
 
 ## Security Notes
 

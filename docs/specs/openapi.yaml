@@ -7,8 +7,12 @@ info:
     trigger request schemas describe the preferred canonical client shape; the
     backend also accepts some shorthand/defaulted fields documented in the guides.
     All API errors use {"error":"message"}. Per-user bearer tokens are required
-    by default; ATLAS_API_TOKEN remains a legacy admin token and explicit loopback
-    development mode may be exempt.
+    by default; ATLAS_API_TOKEN remains an ID-less legacy admin token. On
+    bypass-enabled loopback, a valid bearer takes precedence and only an absent
+    Authorization header uses the ID-less local admin (N1). A failed, empty,
+    non-Bearer, or duplicate Authorization header yields 401 {"error":"unauthorized"}.
+    An uncomparable bearer or selected event-stream query token yields the same
+    401 in every bypass mode (D2). Headerless bypassed requests ignore query tokens.
     Outbound webhook payloads (the `webhooks:` section) are versioned by event
     name, not by a version field: changes are additive-only, and a breaking
     change ships as a new event name (e.g. `approval_overdue.v2`), never as a
@@ -720,6 +724,7 @@ paths:
                     type: array
                     items: {type: string}
                     description: Compatibility warnings for accepted legacy fields with no runtime effect.
+        '400': {$ref: '#/components/responses/WorkflowAuthoringError'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/workflow-templates:
@@ -794,7 +799,7 @@ paths:
                 docs: {type: string}
                 roles:
                   type: array
-                  items: {type: string, enum: [admin, operator, viewer, auditor]}
+                  items: {type: string, enum: [admin, operator, viewer, auditor, approver]}
                 sample_input: {type: object}
                 workflows:
                   type: array
@@ -845,6 +850,7 @@ paths:
                       Compatibility warnings for accepted legacy fields with no runtime
                       effect, same report the workflow save/validate responses carry. Each
                       line names its workflow, since a bundle can hold several.
+        '400': {$ref: '#/components/responses/WorkflowAuthoringError'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/packs/{workflow_id}/export:
@@ -888,6 +894,7 @@ paths:
                 properties:
                   draft:
                     $ref: './workflow-ai-draft.schema.json'
+        '400': {$ref: '#/components/responses/WorkflowAuthoringError'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/workflows/suggest-workers:
@@ -986,6 +993,7 @@ paths:
                     items: {type: string}
                     description: Compatibility warnings for accepted legacy fields with no runtime effect.
         '409': {$ref: '#/components/responses/Error'}
+        '400': {$ref: '#/components/responses/WorkflowAuthoringError'}
         default: {$ref: '#/components/responses/Error'}
     delete:
       tags: [Workflows]
@@ -1019,6 +1027,7 @@ paths:
                     type: array
                     items: {type: string}
                     description: Compatibility warnings for accepted legacy fields with no runtime effect.
+        '400': {$ref: '#/components/responses/WorkflowAuthoringError'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/workflows/{workflow_id}/explain:
@@ -1051,7 +1060,8 @@ paths:
         ATLAS_APPROVAL_WEBHOOK_URL), signs a probe body carrying `test: true`, and sends it
         inline. Writes no delivery row, so the ledger keeps answering "did a real reminder go
         out". A receiver that refuses is a 200 with `ok: false` and the reason; only a missing
-        configuration is a 400.
+        configuration is a 400. A reported probe outcome is audited as
+        `workflow.approval_webhook_tested` with the caller and the boolean `ok` result.
       responses:
         '200':
           description: Probe outcome
@@ -1098,6 +1108,7 @@ paths:
                 properties:
                   draft:
                     $ref: './workflow-ai-draft.schema.json'
+        '400': {$ref: '#/components/responses/WorkflowAuthoringError'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/workflows/{workflow_id}/suggest-triggers:
@@ -1356,6 +1367,7 @@ paths:
       tags: [Workflow Runs]
       operationId: pauseWorkflowRun
       summary: Pause a running workflow
+      description: A state change is audited as `workflow_run.paused`.
       responses:
         '200': {$ref: '#/components/responses/RunResponse'}
         default: {$ref: '#/components/responses/Error'}
@@ -1366,6 +1378,13 @@ paths:
       tags: [Workflow Runs]
       operationId: resumeWorkflowRun
       summary: Resume a paused run or authorize recovery retry
+      description: |
+        A run paused with an in-flight worker or manager node moves to `recovery_required`
+        on Atlas restart. Resuming from `recovery_required` requires `retry_interrupted: true`.
+        A plain resume in that state returns 400 with the error
+        "workflow run requires explicit retry_interrupted authorization".
+        Atlas saves successful node outcomes and their queue advances together.
+        An ordinary resume is audited as `workflow_run.resumed`.
       requestBody:
         content:
           application/json:
@@ -1383,6 +1402,10 @@ paths:
       tags: [Workflow Runs]
       operationId: cancelWorkflowRun
       summary: Cancel a non-terminal workflow run
+      description: >-
+        A state change is audited as `workflow_run.cancelled`, including the IDs of
+        pending approvals cancelled by the request in `details.cancelled_approval_ids`.
+        Cancellation is also requested for active jobs linked to interrupted attempts.
       responses:
         '200': {$ref: '#/components/responses/RunResponse'}
         default: {$ref: '#/components/responses/Error'}
@@ -1525,6 +1548,10 @@ paths:
         - name: run_id
           in: query
           schema: {type: string}
+        - name: eligible
+          in: query
+          schema: {type: string, const: me}
+          description: Match saved members with current decision permission or legacy approvals for a caller with that permission. Applied before limit.
       responses:
         '200':
           description: Approvals
@@ -1534,6 +1561,12 @@ paths:
                 type: object
                 properties:
                   approvals: {type: array, items: {$ref: '#/components/schemas/Approval'}}
+        '400':
+          description: Empty, repeated or unsupported eligible filter
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              example: {error: invalid_eligible_filter}
         default: {$ref: '#/components/responses/Error'}
 
   /api/approvals/{approval_id}/approve:
@@ -1542,8 +1575,14 @@ paths:
       tags: [Approvals]
       operationId: approveWorkflowGate
       summary: Approve a pending gate without choices
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ApprovalOverride'}
       responses:
         '202': {$ref: '#/components/responses/ApprovalDecision'}
+        '400': {$ref: '#/components/responses/ApprovalDecisionBadRequest'}
+        '403': {$ref: '#/components/responses/ApprovalDecisionForbidden'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/approvals/{approval_id}/reject:
@@ -1552,8 +1591,14 @@ paths:
       tags: [Approvals]
       operationId: rejectWorkflowGate
       summary: Reject a pending gate and fail the run
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ApprovalOverride'}
       responses:
         '200': {$ref: '#/components/responses/ApprovalDecision'}
+        '400': {$ref: '#/components/responses/ApprovalDecisionBadRequest'}
+        '403': {$ref: '#/components/responses/ApprovalDecisionForbidden'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/approvals/{approval_id}/choose:
@@ -1571,8 +1616,12 @@ paths:
               required: [choice]
               properties:
                 choice: {type: string, minLength: 1}
+                override: {type: boolean}
+                reason: {type: string, description: Required when an out-of-set admin explicitly opts in, with 1–500 Unicode code points after trimming.}
       responses:
         '202': {$ref: '#/components/responses/ApprovalDecision'}
+        '400': {$ref: '#/components/responses/ApprovalDecisionBadRequest'}
+        '403': {$ref: '#/components/responses/ApprovalDecisionForbidden'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/workflow-triggers:
@@ -1771,6 +1820,7 @@ paths:
       description: |
         `from`/`to` bound entries by created_at (inclusive; ISO-8601 date or
         timestamp). `format=csv` exports the same rows for compliance hand-off.
+        JSON entries include `prev_hash` and `row_hash`. Requires `audit.read` (admin or auditor).
       parameters:
         - {$ref: '#/components/parameters/Limit100'}
         - {$ref: '#/components/parameters/UsageFrom'}
@@ -1787,6 +1837,31 @@ paths:
                   audit: {type: array, items: {$ref: '#/components/schemas/AuditEntry'}}
             text/csv:
               schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+
+  /api/audit/verify:
+    get:
+      tags: [Audit]
+      operationId: verifyAuditChain
+      summary: Verify the complete local audit chain
+      description: >-
+        Requires `audit.read` (admin or auditor). Reports the stored head and the first
+        inconsistent row in ascending ID order, if any. Compare a previously recorded
+        head at its original ID to detect changes that preserve the local chain.
+      responses:
+        '200':
+          description: Audit chain report, including when verification fails
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, count, head_id, head_hash, first_bad_id]
+                properties:
+                  ok: {type: boolean}
+                  count: {type: integer, minimum: 0}
+                  head_id: {type: [integer, 'null'], description: Largest stored ID. Null for an empty log.}
+                  head_hash: {type: [string, 'null'], description: Stored hash at head_id. Null if empty or unreadable as text.}
+                  first_bad_id: {type: [integer, 'null'], description: First stored row that fails verification.}
         default: {$ref: '#/components/responses/Error'}
 
   /api/metrics:
@@ -1867,6 +1942,28 @@ webhooks:
           description: Receiver accepted the delivery (any 2xx counts as delivered)
         '401':
           description: Signature mismatch — not transient, so retrying cannot fix it; the delivery dead-letters as failed
+
+  approvalUnstaffed:
+    post:
+      tags: [Deliveries]
+      summary: Signed approval_unstaffed alert (contract v1)
+      description: A newly inserted restricted approval has no eligible approvers. Deduplicate by delivery_id across retries.
+      parameters:
+        - name: X-Atlas-Signature
+          in: header
+          required: true
+          schema: {type: string}
+          description: '"sha256=<hex>" — HMAC-SHA256 over the exact request bytes, keyed by ATLAS_SECRET_KEY'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ApprovalUnstaffedEvent'}
+      responses:
+        '204':
+          description: Receiver accepted the delivery (any 2xx counts as delivered)
+        '401':
+          description: Signature mismatch
 
 components:
   securitySchemes:
@@ -1953,6 +2050,29 @@ components:
             type: object
             properties:
               run: {$ref: '#/components/schemas/WorkflowRun'}
+    WorkflowAuthoringError:
+      description: Invalid workflow input, including human_gate.approvers selectors
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - {$ref: '#/components/schemas/InvalidGateApprovers'}
+              - {$ref: '#/components/schemas/Error'}
+    ApprovalDecisionBadRequest:
+      description: Invalid request, state, choice, or override reason
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {error: invalid_override_reason}
+    ApprovalDecisionForbidden:
+      description: Caller lacks route permission (forbidden) or is ineligible to decide this approval (approval_not_eligible).
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: {enum: [forbidden, approval_not_eligible]}
     ApprovalDecision:
       description: Approval and updated run
       content:
@@ -2016,7 +2136,7 @@ components:
       properties:
         id: {type: [string, 'null']}
         username: {type: string}
-        role: {type: string, enum: [admin, operator, viewer, auditor]}
+        role: {type: string, enum: [admin, operator, viewer, auditor, approver]}
         status: {type: string, enum: [active, disabled]}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
@@ -2027,7 +2147,7 @@ components:
       properties:
         username: {type: string}
         password: {type: string, format: password}
-        role: {type: string, enum: [admin, operator, viewer, auditor]}
+        role: {type: string, enum: [admin, operator, viewer, auditor, approver]}
         status: {type: string, enum: [active, disabled]}
 
     Session:
@@ -2436,6 +2556,14 @@ components:
         reason: {type: string}
         state: {enum: [matched, fallback, unavailable]}
 
+    InvalidGateApprovers:
+      type: object
+      required: [error, node_key, reason]
+      properties:
+        error: {const: invalid_gate_approvers}
+        node_key: {type: string}
+        reason: {enum: [invalid_shape, role_cannot_decide, unknown_user, inactive_user, user_cannot_decide]}
+
     WorkflowRun:
       type: object
       required: [id, name, state, input, current_nodes, counters]
@@ -2452,6 +2580,16 @@ components:
         started_at: {type: [string, 'null'], format: date-time}
         finished_at: {type: [string, 'null'], format: date-time}
         updated_at: {type: string, format: date-time}
+        trigger:
+          type: object
+          description: Creation-time trigger provenance, present only when recorded at run creation.
+          readOnly: true
+          additionalProperties: false
+          required: [id, created_by, created_by_username]
+          properties:
+            id: {type: string}
+            created_by: {type: [string, 'null']}
+            created_by_username: {type: [string, 'null']}
       additionalProperties: true
 
     RuntimeNode:
@@ -2540,8 +2678,16 @@ components:
         updated_at: {type: string, format: date-time}
       additionalProperties: true
 
+    ApprovalOverride:
+      type: object
+      description: Optional opt-in for an out-of-set active admin who is not the excluded requester. Legacy and eligible callers ignore these fields.
+      properties:
+        override: {type: boolean}
+        reason: {type: string, description: Required for an override, with 1–500 Unicode code points after trimming.}
+
     Approval:
       type: object
+      required: [decided_by, decided_by_username, decided_via]
       properties:
         id: {type: string}
         run_id: {type: string}
@@ -2568,6 +2714,9 @@ components:
         created_at: {type: string, format: date-time}
         decided_at: {type: [string, 'null'], format: date-time}
         updated_at: {type: string, format: date-time}
+        decided_by: {type: [string, 'null'], readOnly: true}
+        decided_by_username: {type: [string, 'null'], readOnly: true}
+        decided_via: {type: [string, 'null'], enum: [eligible, admin_override, legacy, null], readOnly: true}
       additionalProperties: true
 
     TriggerType:
@@ -2597,7 +2746,7 @@ components:
       allOf:
         - {$ref: '#/components/schemas/WorkflowTriggerInput'}
         - type: object
-          required: [id, name, type, config, enabled, created_at, updated_at]
+          required: [id, name, type, config, enabled, created_at, updated_at, created_by, created_by_username]
           properties:
             id: {type: string}
             last_fired_at: {type: [string, 'null'], format: date-time}
@@ -2607,6 +2756,8 @@ components:
             last_event_at: {type: [string, 'null'], format: date-time}
             created_at: {type: string, format: date-time}
             updated_at: {type: string, format: date-time}
+            created_by: {type: [string, 'null'], readOnly: true}
+            created_by_username: {type: [string, 'null'], readOnly: true}
           additionalProperties: true
 
     TriggerEvent:
@@ -2641,11 +2792,47 @@ components:
           type: [object, 'null']
           additionalProperties: true
           description: >-
-            D2c-2: frozen event body for an event delivery (approval_overdue); null for a
+            Frozen event payload for approval_overdue or approval_unstaffed; null for a
             run-completion delivery, whose body is rebuilt from the run on every attempt.
             Carries the `event` discriminator that tells the two kinds of row apart.
-            An event delivery's payload is an ApprovalOverdueEvent (contract v1).
+            See ApprovalOverdueEvent and ApprovalUnstaffedEvent (contract v1) for the signed envelopes. Delivery stamps are added on send.
       additionalProperties: true
+
+    ApprovalUnstaffedEvent:
+      type: object
+      additionalProperties: false
+      required: [event, delivery_id, signed_at, cause, reason, approval, run]
+      properties:
+        event: {const: approval_unstaffed}
+        delivery_id: {type: string, description: Deterministic dlv_apr_<approval_id>_unstaffed}
+        signed_at: {type: string, format: date-time}
+        cause: {enum: [empty_eligible_set, invalid_gate_approvers]}
+        reason: {enum: [invalid_shape, role_cannot_decide, null]}
+        approval:
+          type: object
+          additionalProperties: false
+          required: [id, label, reason, created_at]
+          properties:
+            id: {type: string}
+            label: {type: string}
+            reason: {type: string}
+            created_at: {type: string, format: date-time}
+        run:
+          type: object
+          additionalProperties: false
+          required: [id, node_key, workflow_definition_id, workflow_name]
+          properties:
+            id: {type: string}
+            node_key: {type: string}
+            workflow_definition_id: {type: [string, 'null']}
+            workflow_name: {type: string}
+      oneOf:
+        - properties:
+            cause: {const: empty_eligible_set}
+            reason: {type: 'null'}
+        - properties:
+            cause: {const: invalid_gate_approvers}
+            reason: {enum: [invalid_shape, role_cannot_decide]}
 
     ApprovalOverdueEvent:
       type: object
@@ -2728,4 +2915,6 @@ components:
         resource_id: {type: string}
         details: {type: object, additionalProperties: true}
         created_at: {type: string, format: date-time}
+        prev_hash: {type: string, description: Previous row hash or 64 zeroes for the first row.}
+        row_hash: {type: string, description: Lowercase hexadecimal SHA-256 of the chained row.}
       additionalProperties: true

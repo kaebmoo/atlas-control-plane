@@ -3,8 +3,15 @@
 > TL;DR (ไทย): สำรองฐานข้อมูลด้วย `scripts/backup.sh` ซึ่งใช้ SQLite online
 > `.backup` — ปลอดภัยแม้ Atlas กำลังรันอยู่ (ไม่ต้องหยุดเซิร์ฟเวอร์). คืนค่าโดย
 > หยุด Atlas, วางไฟล์ snapshot ทับ `ATLAS_DB`, แตกไฟล์ `atlas-uploads-*.tar.gz`
-> (ไฟล์แนบชนิด `file_ref` อยู่นอก SQLite) คืนลงโฟลเดอร์ uploads แล้วสตาร์ทใหม่ (schema จะ
-> migrate เดินหน้าให้อัตโนมัติ). ข้อจำกัด: SQLite รองรับ **ผู้เขียนทีละรายเดียว** — รับได้
+> (ไฟล์แนบชนิด `file_ref` อยู่นอก SQLite) คืนลงโฟลเดอร์ uploads แล้วตรวจ audit chain ด้วย
+> `python3 -m atlas.admin audit-verify` ก่อนสตาร์ทใหม่ ให้รันกับสำเนาที่เขียนได้
+> เพราะคำสั่งเปิดฐานข้อมูลเพื่ออ่านและเขียนและจะใช้ migration ที่ยังค้างอยู่
+> หากมี head ที่เคยบันทึกไว้สำหรับ snapshot ให้เทียบ ID และแฮชด้วย
+> หากย้อนกลับไปใช้ Atlas ก่อน G2 ให้คืนฐานข้อมูลก่อน G2 ด้วย เพราะ Atlas รุ่นเก่า
+> จะเพิ่มแถว audit โดยไม่มีแฮช และการรัน migration ตามปกติซ้ำจะไม่ซ่อม chain
+> การตรวจสอบอ่าน log ทั้งหมดทีละแถว ส่วน signed export โหลดทั้ง log เข้า RAM
+> (ประมาณ 1 GB ที่ 500,000 แถว ขึ้นกับขนาดแถว) ควร export log ขนาดใหญ่นอกช่วงงานหนาแน่น
+> SQLite รองรับ **ผู้เขียนทีละรายเดียว** — รับได้
 > ที่สเกล single-tenant; ทำ backup ตามรอบ (เช่น cron รายชั่วโมง/รายวัน).
 
 Atlas stores all state in one SQLite file (`ATLAS_DB`, default
@@ -81,19 +88,42 @@ encryption buys nothing.
    tar -xzf /srv/atlas-bak/atlas-uploads-20260629T120000Z.tar.gz -C /opt/atlas/data
    ```
    Skip this step only if the snapshot has no `file_ref` artifacts (no tarball was produced).
-5. **Start Atlas** (`systemctl start atlas`). On startup the migration runner brings
-   the restored schema forward to the current version if the snapshot is older;
-   restoring a snapshot at the same or newer version is a no-op. `ATLAS_SECRET_KEY`
+5. **Verify the restored audit chain** before starting Atlas:
+   ```bash
+   ATLAS_DB=/opt/atlas/data/atlas.sqlite python3 -m atlas.admin audit-verify
+   ```
+   `atlas.admin audit-verify` opens the database read-write to apply pending migrations, so run it on a writable copy.
+   The command exits nonzero if the chain is broken.
+   For a snapshot that predates the chain, the migration establishes a new baseline.
+   If you have a previously recorded head for this snapshot, compare both the
+   reported `head_id` and `head_hash` to that record. Investigate a verification
+   failure or a head mismatch before accepting the restore.
+6. **Start Atlas** (`systemctl start atlas`). `ATLAS_SECRET_KEY`
    must be set to the same key that was active when the snapshot was taken — worker
    tokens are encrypted at rest keyed by it, and a mismatched (or missing) key makes
    every stored token undecryptable.
-6. Verify (e.g. dashboard loads, `GET /api/usage` responds, `GET /api/workers`
+7. Verify (e.g. dashboard loads, `GET /api/usage` responds, `GET /api/workers`
    responds without error, an artifact download succeeds), then delete the `.bak`
    file. A `GET /api/workers` failure with a 400 about the stored worker token is
    the signature of a wrong or missing `ATLAS_SECRET_KEY`.
 
 A snapshot is a normal SQLite file — you can also inspect it directly:
 `sqlite3 atlas-<ts>.sqlite "SELECT MAX(version) FROM schema_version;"`.
+
+### Rollback before G2
+
+Pair a pre-G2 Atlas binary with a pre-G2 database snapshot. A pre-G2 binary
+running against a migrated database appends audit rows without hashes. Subsequent
+verification reports the first such row as `first_bad_id`, even after upgrading
+Atlas again. The report is valid tamper evidence for the broken chain. Re-running
+normal migrations leaves the break in place because migration 018 is already
+recorded as applied.
+
+### Audit verification and export
+
+Verification streams the audit log and scans every row on each request. Signed
+audit export loads the entire log into memory. At around 500,000 rows, allow for
+roughly 1 GB of memory, depending on row size. Run large exports off-peak.
 
 ## Single-writer caveat
 

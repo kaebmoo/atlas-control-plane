@@ -475,6 +475,22 @@ Rules:
 - Renaming a choice ID must atomically refactor every `human_selected.choice` reference.
 - Deleting a referenced choice must be blocked or require deleting its edges at the same time.
 
+The optional `approvers` object restricts who may decide at each visit.
+For example, `{"roles":["approver"],"exclude_requester":true}` selects
+active approvers and excludes the identified direct requester. Preserve the
+object on round-trip, including an explicit false. For legacy authorization,
+omit `approvers`. The object is non-null, allows only `users`, `roles`
+and `exclude_requester`, and needs at least one non-empty selector array.
+Both arrays require unique strings. Usernames are exact and case-sensitive,
+with no surrounding whitespace. Role choices come from
+`atlas_deciding_roles` (`admin`, `operator`, `approver`), independently
+of worker roles. The boolean `exclude_requester` defaults to false.
+
+Decision controls for the `approver` role and explicit admin overrides are
+API-only until Flow Designer U1. The embedded console remains read-only
+for approvers. Its existing admin/operator buttons apply ordinary
+eligibility and cannot request override.
+
 ## 8. Edge and condition specification
 
 Canonical edge:
@@ -660,7 +676,7 @@ the correct join.
 | `allowed_workspace_ids` | string[] | workspace allowlist |
 | `stop_on_first_failure` | boolean | true = stop after the first failed branch |
 | `file_handoff` | boolean | opt-in enabling edge `push_files` (T9b); off by default |
-| `approval_webhook_url` | string or null | D2c-2: where Atlas POSTs an `approval_overdue` event for this workflow; overrides `ATLAS_APPROVAL_WEBHOOK_URL` and is still subject to the outbound allowlist |
+| `approval_webhook_url` | string or null | Destination for `approval_overdue` and `approval_unstaffed` events. Overrides `ATLAS_APPROVAL_WEBHOOK_URL` and is subject to the outbound allowlist. |
 | `approval_overdue_hours` | integer[] | D2c-2: ascending, unique hours after which a still-pending approval notifies; the position is the escalation level, so `[72, 168]` means level 1 at 72h and level 2 at 168h |
 
 Recommended defaults for a new workflow:
@@ -820,6 +836,12 @@ Validate against the current Fleet state:
 - the route does not violate policy allowlists;
 - trigger `source_workflow_definition_id` and `worker_id` references exist;
 - AI output does not invent IDs absent from context.
+
+Atlas checks human-gate selectors against its account directory. Draft
+saves can keep unresolved or inactive names. Active saves, explicit
+validation and validated AI draft/repair output require known active
+deciders. Surface the typed `invalid_gate_approvers` response using
+`node_key` and `reason`. See the [API selector contract](api-reference-en.md#human-gate-approver-selectors).
 
 ### 15.4 Error format for UI and AI
 

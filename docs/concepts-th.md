@@ -27,6 +27,7 @@
 13. [การตัดสินใจและการอนุมัติโดยผู้ใช้](#13-การตัดสินใจและการอนุมัติโดยผู้ใช้)
 14. [Usage metering](#14-usage-metering)
 15. [Fleet, packs, BYOK และ health](#15-fleet-packs-byok-และ-health)
+16. [Audit chain](#16-audit-chain)
 
 ---
 
@@ -51,6 +52,30 @@ Atlas เก็บใน SQLite
 | **trigger / trigger event** | แหล่ง automation และประวัติการ dedupe/รัน |
 | **audit log** | บันทึก action ของผู้ใช้และระบบ |
 | **usage event** | raw usage แบบ idempotent สำหรับ terminal job หรือ workflow run หนึ่งรายการ |
+
+### บัญชีและการเข้าถึงผ่าน loopback
+
+Atlas ตรวจ bearer ที่เลือกเทียบกับ `ATLAS_API_TOKEN` ก่อนตรวจ token รายบัญชี
+หากตรงกับ legacy token จะใช้ `legacy` ซึ่งมีสิทธิ์ admin และไม่มี account ID
+bearer รายบัญชีที่ถูกต้องใช้ role ปัจจุบันของบัญชี แม้เรียกผ่าน loopback
+role `approver` มีสิทธิ์ `read` สำหรับทรัพยากรทั่วไปทั้ง instance และ
+`approvals.decide` โดยไม่มีสิทธิ์สั่งงานหรือจัดการ workflow
+
+ตาม N1 หากตั้ง `ATLAS_LOOPBACK_NO_AUTH=true` จะมีผลเฉพาะ socket peer
+`127.0.0.1` และ `::1` เฉพาะคำขอที่ไม่มี `Authorization` จึงใช้ `local`
+ซึ่งมีสิทธิ์ admin และไม่มี account ID แม้จะส่ง query token มาด้วย header ที่ว่าง
+ใช้ scheme อื่น ผิดรูปแบบ ส่งซ้ำ หรือยืนยันตัวตนไม่ผ่านด้วยเหตุอื่น ได้รับ HTTP 401
+ระบบยังตรวจ RBAC หลังยืนยันตัวตน เมื่อ bypass ไม่มีผล ระบบให้
+`Bearer ` ที่ไม่ว่างใน header มาก่อน query token ตัวแรกที่ parse ได้ โดยใช้
+query token ได้เฉพาะคำขอ GET ที่ path ลงท้ายด้วย `/events`
+ตาม D2 credential ที่เปรียบเทียบไม่ได้ เช่น bearer หรือ query token ที่ถูกเลือก
+และมีอักขระนอก ASCII ได้รับ HTTP 401 `{"error":"unauthorized"}` ในทุกโหมด
+
+ค่าเริ่มต้นของ bypass คือปิด หากเปิด bypass และใช้ CORS ค่าเริ่มต้นแบบ wildcard
+หน้าเว็บใน browser ของผู้พัฒนาสามารถส่งคำขอ admin โดยไม่มี header ได้
+`local` สามารถสร้างบัญชี admin จริงและใช้เพื่อ override restricted gate ตามกฎที่กำหนด
+การรับประกันสิทธิ์ตัดสิน restricted approval ใน production อยู่ภายใต้เงื่อนไขว่าปิด
+bypass รวมถึงเมื่อวางหลัง proxy หรือ BFF บนเครื่องเดียวกัน
 
 ---
 
@@ -91,9 +116,9 @@ terminal กลับมาที่ callback endpoint ที่มี signed to
 ไม่กลับมา reaper จะตัด job เป็น failed หลัง `ATLAS_CALLBACK_TIMEOUT_SECONDS`
 การ restart Atlas จะ**ไม่**ล้ม job ที่รอ callback — งานยังรันอยู่บน worker จริง
 และปิดได้ด้วย callback ที่มาช้า (หรือ reaper) — ต่างจาก job แบบ stream ที่
-connection ขาดไปพร้อม restart ส่วน workflow run พฤติกรรมเดิมไม่เปลี่ยน: run
-ที่โดน restart กลาง node ยังพักที่ `recovery_required` (recovery entry จะติดธง
-`callback_pending` ให้ และผลของ job ยังมาลงที่ job row ตามปกติ)
+connection ขาดไปพร้อม restart ส่วน workflow run ที่ถูกขัดจังหวะระหว่างรัน node
+จะเปลี่ยนเป็น `recovery_required` รวมถึง run ที่ pause ไว้ รายการ recovery จะติดธง
+`callback_pending` ให้ job ของ node และผลของ job ยังมาลงที่ job row ตามปกติ
 รายละเอียด: [API reference §6](specs/api-reference-th.md)
 
 ---
@@ -103,15 +128,20 @@ connection ขาดไปพร้อม restart ส่วน workflow run พ�
 | สถานะ | ความหมาย |
 | --- | --- |
 | `running` | กำลังรัน node |
-| `paused` | ผู้ใช้สั่งหยุด; resume ทำต่อโดยไม่ทำ node ที่เสร็จแล้วซ้ำ |
+| `paused` | ผู้ใช้สั่ง pause หรือสร้าง run แบบ hold หลังเริ่มระบบใหม่ run จะยังอยู่ในสถานะนี้หากไม่มีการรัน worker หรือ manager node ที่ถูกขัดจังหวะ |
 | `waiting_for_human` | หยุดรอการตัดสินใจจากผู้ใช้ที่ `human_gate` |
-| `recovery_required` | Atlas restart กลางคัน; node ที่ค้างต้อง retry เอง |
+| `recovery_required` | ต้องอนุญาตให้ retry อย่างชัดเจนหลังเริ่มระบบใหม่ รวมถึงกรณี run ที่ pause ไว้ขณะ worker หรือ manager node ยังทำงานค้าง |
 | `succeeded` | node ที่ไปถึงได้เสร็จทั้งหมด |
 | `failed` | node ล้มเหลวหรือ guard ทำงาน |
 | `cancelled` | ผู้ใช้ยกเลิก |
 
-หลัง restart, node ที่ค้างจะ **ไม่** ถูก retry อัตโนมัติ — ใช้ **Retry interrupted**
-หลังตรวจความเสี่ยง side effect ซ้ำเท่านั้น ดู diagram lifecycle ได้ใน
+หลังเริ่มระบบใหม่ ใช้ **Retry interrupted** เพื่ออนุญาตให้สร้าง job ใหม่สำหรับ worker
+หรือ manager node ที่ถูกขัดจังหวะหลังตรวจความเสี่ยงที่ side effect จะเกิดซ้ำแล้ว
+แม้ job จบแล้ว หาก node ยังไม่เสร็จใน workflow และ attempt ยังอยู่ในสถานะ `running`
+ก็ถือว่าถูกขัดจังหวะ Atlas บันทึก attempt ที่สำเร็จ เส้นทางขาออก event และคิวที่อัปเดต
+ในธุรกรรมเดียวกัน run ที่ pause ไว้และไม่มี attempt ที่ถูกขัดจังหวะจะยังคงอยู่ในสถานะเดิม
+และเมื่อ resume จะทำงานต่อจากคิวที่บันทึกไว้
+ดู diagram lifecycle ได้ใน
 [คู่มือเว็บ §7](guides/web-user-guide-th.md#7-monitor-ติดตาม-workflow)
 
 ---
@@ -166,6 +196,7 @@ connection ขาดไปพร้อม restart ส่วน workflow run พ�
 | `label` | ข้อความที่แสดงให้ผู้ใช้ |
 | `reason` | เหตุผลที่ต้องอนุมัติ |
 | `choices` | สำหรับจุดตัดสินใจแบบมีตัวเลือก: รายการ `{id, label}` |
+| `approvers` | ตัวเลือก username และ role รวมถึงการตัดผู้ขอออก สำหรับกำหนด restricted gate |
 
 ดู [§13](#13-การตัดสินใจและการอนุมัติโดยผู้ใช้)
 
@@ -503,6 +534,10 @@ internal event สามชนิดยิงโดย Atlas เท่านั�
 trigger event ไล่สถานะ `received` → `started` หรือ `ignored` (เช่น `dedupe_key` ซ้ำ)
 หรือ `failed`
 
+Trigger เก็บ account ID และ username ของผู้สร้าง ณ เวลาสร้าง run ใหม่ที่เริ่มจาก
+trigger มีฟิลด์ `trigger` เพื่อยืนยันข้อมูลดังกล่าว การเริ่มจาก trigger ทุกแบบระบุผู้ขอ
+เป็นระบบ จึงไม่ตัดบัญชีใดออกจากสิทธิ์ตัดสินเพียงเพราะบัญชีนั้นสร้างหรือสั่ง fire trigger
+
 ตัวอย่าง API อยู่ใน [ตัวอย่าง Workflow](workflow-examples.md)
 
 ---
@@ -522,6 +557,23 @@ node `human_gate` คือจุดที่ workflow หยุดรอกา�
 สถานะ approval: `pending` → `approved` | `rejected` | `chosen` (จุดตัดสินใจแบบมีตัวเลือก;
 id ที่เลือกเก็บไว้ที่ `selected_choice`) | `cancelled` (ตั้งให้ approval ที่ยังค้างสถานะ
 `pending` ทุกตัวเมื่อ run ถูกยกเลิก)
+
+หากละ `approvers` ระบบใช้สิทธิ์ตาม role แบบ legacy หากกำหนดไว้ ระบบจับคู่
+`users` และ `roles` กับบัญชี active ที่มีสิทธิ์ตัดสิน แล้วบันทึก ID ต่อการเข้า gate
+แต่ละครั้ง `exclude_requester: true` ตัดบัญชีที่ขอเริ่ม run โดยตรงออก รวมถึงสิทธิ์
+override ของบัญชีดังกล่าว ระบบตรวจสถานะบัญชีและสิทธิ์อีกครั้งเมื่อตัดสิน admin ที่
+active แต่อยู่นอกกลุ่มสามารถ override โดยยืนยันอย่างชัดแจ้งและระบุเหตุผลที่ถูกต้อง
+identity ที่ไม่มี account ID ตัดสิน legacy approval ได้ ผู้ใช้ role approver
+ตัดสินผ่าน API และ admin ทำ override ผ่าน API จนถึง Flow Designer U1
+ส่วน embedded console ยังให้ approver อ่านข้อมูลได้อย่างเดียว
+
+หาก snapshot ว่าง รวมถึงกรณี selector ที่บันทึกไว้ผิดโครงสร้าง restricted approval
+จะคงสถานะ pending เพื่อรอ override จากผู้มีสิทธิ์หรือการยกเลิก run ระบบบันทึก
+audit และ run event เมื่อมี outbound service และกำหนด URL จะสร้าง alert
+`approval_unstaffed` ที่ลงลายเซ็นทันที ผลการตัดสินแสดง account ID, username
+ณ เวลาตัดสิน และวิธีตัดสินใน `decided_via` ส่วนเหตุผล override อยู่ใน audit เท่านั้น
+ดูสัญญา selector ตัวกรองรายการ และการตัดสินใน
+[API reference](specs/api-reference-th.md#10-approvals)
 
 approval ที่ยัง `pending` จะถูกนับอายุ ทุกขั้นใน `policy.approval_overdue_hours` (หรือค่า
 default ของ deployment `ATLAS_APPROVAL_OVERDUE_HOURS`) จะยิง webhook `approval_overdue` ที่
@@ -572,3 +624,32 @@ Atlas เขียน usage event `job` หนึ่งรายการต่�
   [Managed Inference Gateway](specs/managed-inference.md)
 - **Health (`/healthz`)** — endpoint liveness แบบไม่ต้อง auth คืนสถานะ + version ใช้โดย
   Fleet ในการ provision และติดตาม instance
+
+## 16. Audit chain
+
+Atlas เชื่อมแถว audit ตาม `id` จากน้อยไปมาก และคำนวณค่าแฮชใน transaction เดียวกับที่เพิ่มแถว
+migration คำนวณค่าแฮชให้แถวเดิมตามลำดับเดียวกัน
+
+`row_hash` คือค่าแฮช SHA-256 ในรูปเลขฐานสิบหกตัวพิมพ์เล็ก โดยคำนวณจาก `prev_hash` แบบ ASCII
+ต่อด้วยไบต์ UTF-8 ของ JSON array แบบกระชับตามลำดับฟิลด์
+`[id, action, actor, resource_type, resource_id, details, created_at]`
+ใช้รูปแบบการเข้ารหัสของ Python `json.dumps(fields, ensure_ascii=True, separators=(",", ":"))`
+แปลง ID จำนวนเต็มเป็นสตริงเลขฐานสิบ และเข้ารหัสฟิลด์อื่นเป็นสตริงตามที่จัดเก็บ
+(SQL NULL เป็น JSON `null` ซึ่งต่างจาก `""`) สมาชิก `details` ใช้ TEXT เดิมที่จัดเก็บไว้
+รวมช่องว่างและอักขระ escape ทั้งหมด `prev_hash` ของแถวแรกคือเลขศูนย์แบบ ASCII 64 ตัว
+
+`GET /api/audit/verify` และ `python3 -m atlas.admin audit-verify` ตรวจความสอดคล้องของ chain
+ในฐานข้อมูลและรายงาน head ปัจจุบัน คำสั่ง admin คืน exit code ที่ไม่ใช่ศูนย์เมื่อ chain ขาด
+ไฟล์ export ที่ลงลายเซ็นเก็บ chain ที่ตรวจแล้วทั้งหมดตามลำดับ ID สตริง `details` ที่จัดเก็บ
+และ ID กับแฮชของ head จาก snapshot เดียวกัน ตั้ง `ATLAS_SECRET_KEY` ใน environment
+เพื่อลงลายเซ็นและตรวจสอบไฟล์ด้วย HMAC-SHA256
+
+```bash
+python3 -m atlas.usage audit-export audit.json
+python3 -m atlas.usage audit-verify audit.json
+```
+
+ตัว chain ใช้แฮชแบบไม่มีคีย์ การเทียบกับ head ที่บันทึกไว้ก่อนหน้า ณ ID เดิม
+ทำให้ตรวจพบการแก้ไข การลบ หรือการสลับลำดับของแถวที่ head นั้นครอบคลุม
+ระบบตรวจไม่พบการตัดทิ้งหรือเขียนใหม่ในส่วนท้ายที่ไม่เคยมี head อ้างอิง
+การบันทึก head นอกเครื่องเป็นงานในอนาคต [Threat model](specs/threat-model.md#audit-chain-integrity)

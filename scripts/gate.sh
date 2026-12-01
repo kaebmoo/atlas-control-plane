@@ -12,7 +12,7 @@ python3 -m py_compile \
   fleet/fleet.py fleet/cdr.py fleet/__main__.py fleet/check_fleet.py \
   notify/notify.py notify/__main__.py notify/check_notify.py \
   scripts/check_workflows.py scripts/check_workflow_api.py scripts/check_workflow_interface.py scripts/check_usage.py \
-  scripts/check_auth.py scripts/check_migrations.py scripts/check_packs.py \
+  scripts/check_auth.py scripts/check_guarantees.py scripts/check_gate_approvers.py scripts/check_migrations.py scripts/check_packs.py \
   scripts/check_cdr.py scripts/check_byok_helper.py scripts/check_silo.py \
   scripts/check_jobs.py scripts/check_backup.py scripts/check_audit_fixes.py \
   scripts/check_docs.py scripts/check_stress.py scripts/check_fuzz.py \
@@ -21,7 +21,8 @@ python3 -m py_compile \
   scripts/check_observability.py scripts/check_permit_poc.py scripts/check_booth_poc.py scripts/check_event_views.py \
   scripts/check_lib.py scripts/check_async_jobs.py scripts/check_worker_state.py \
   scripts/check_job_artifacts.py scripts/check_file_handoff.py scripts/check_dashboard_surfaces.py \
-  scripts/check_headless.py scripts/check_workflow_status.py scripts/serve_ui.py
+  scripts/check_headless.py scripts/check_workflow_status.py scripts/serve_ui.py \
+  scripts/check_audit_chain.py
 
 node --check atlas/static/app.js
 
@@ -32,6 +33,8 @@ python3 scripts/check_workflow_api.py
 python3 scripts/check_workflow_interface.py  # Milestone B: workflow.interface contract (docs/adr/0002)
 python3 scripts/check_workflow_status.py     # status enforcement: draft/active/disabled × execution_mode + 016 backfill
 python3 scripts/check_auth.py
+python3 scripts/check_guarantees.py   # E1: guarantee evidence + independent role/route matrix
+python3 scripts/check_gate_approvers.py  # G1: gate approvers, bearer precedence, receipts
 python3 scripts/check_usage.py
 python3 scripts/check_migrations.py   # M3
 python3 scripts/check_packs.py        # M6 + M8 signing
@@ -59,5 +62,6 @@ python3 scripts/check_file_handoff.py   # T9b: /v1/inputs file handoff — two w
 python3 scripts/check_dashboard_surfaces.py  # T1/T3/T9a/T9b web surfaces: usage tokens+cost, job collect/async, builder handoff
 python3 scripts/check_headless.py     # headless API/UI split: ATLAS_SERVE_UI, CORS allowlist, API_BASE wiring, dev UI server
 python3 notify/check_notify.py        # notify sidecar: raw-byte HMAC, durable dedup, routing walk-down, channel fan-out isolation
+python3 scripts/check_audit_chain.py  # G2: tamper-evident audit chain, signed export and attribution
 
 echo "=== completion gate GREEN ==="
