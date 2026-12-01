@@ -45,6 +45,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through `POST /api/workflow-triggers/{trigger_id}/fire` now has the firing account as its
   requester, so `exclude_requester: true` excludes whoever fired it. Scheduled and internal
   event fires keep `system:trigger`.
+- **Approver inbox in flow-designer** (plan stage U1, in the flow-designer repository): approvers
+  get a `/approvals` inbox (`eligible=me`), decision receipts on run detail, a "No eligible
+  approver" notice for unstaffed gates and, for admins, an explicit override with a reason.
+  Approver decisions are no longer API-only. No Atlas code change.
+- **atlas-control-web retirement record** (plan stage U0, in the flow-designer repository):
+  flow-designer `docs/ATLAS_CONTROL_WEB_RETIREMENT.md` compares every capability of the
+  retired console with flow-designer and files the gaps as flow-designer follow-ups. Docs only.
 - **Gate approvers** (plan stage G1, [ADR 0003](docs/adr/0003-human-gate-approvers.md)): a
   `human_gate` can carry `approvers` (`users`, `roles`, `exclude_requester`). Atlas stores the
   eligible accounts with each approval when the gate opens, and only those accounts — with

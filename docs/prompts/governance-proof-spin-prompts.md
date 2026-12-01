@@ -648,6 +648,25 @@ Then, each as its own small commit:
 - editor: surface Atlas's validation error for an unguarded node next to the node.
 Update docs/ATLAS_LIMITATIONS.md (resolve the approver part of the P2 item only).
 Requalify the contract tests against the new Atlas SHA. Stop at the phase gate.
+
+Addendum after the G4 merge (Atlas main 163a943, #66):
+- Verify against Atlas main 163a943 or later (G1 + G4 merged; ADR 0004 decisions 12
+  and 13).
+- Decision 12: a run started via POST /api/workflow-triggers/{id}/fire uses the FIRING
+  account as its private requester, so whoever fires from flow-designer cannot decide or
+  override a gate with exclude_requester: true in that run. The requester is not
+  returned; the run's `trigger` receipt is provenance only, so do not present the
+  trigger creator as the requester. Requalify any contract fixture that assumes
+  fire => system:trigger (U1 was built before G4 merged).
+- Fleet: POST /api/workers/{id}/gate-required, closed body {gate_required: boolean},
+  admin only, 400 invalid_gate_required; Worker.gate_required is always a boolean.
+- 403 {error:"worker_gate_required", worker_id} can come from POST /api/jobs,
+  /api/routes/resolve and the builder routes; 400 {error:"workflow_worker_gate_required",
+  worker_id, node_key, reason} from workflow save/PUT/validate, pack import and AI
+  draft/repair. Map each of the six `reason` codes to copy shown next to node_key.
+- Run detail may show node errors worker_gate_required and
+  worker_gate_required_recovery_replay; explain them (a replay needs a new run and a
+  new approval).
 ```
 
 ---
