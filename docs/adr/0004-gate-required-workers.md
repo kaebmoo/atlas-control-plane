@@ -2,604 +2,500 @@
 
 - **Status:** Proposed
 - **Date:** 2026-11-30
-- **Deciders:** Atlas owner, before G4 begins. G4 follows G1.
+- **Deciders:** Atlas owner, before G4 begins. G4 requires B1 and G1.
+
+On acceptance, this ADR supersedes [plan §6.2](../plans/governance-proof-plan.md#62-g4--gate-required-workers-adr-0004),
+the [G4 DoD row](../plans/governance-proof-plan.md#5-definition-of-done-per-stage)
+and the [Stage G4 prompt](../prompts/governance-proof-spin-prompts.md#stage-g4--gate-required-workers-atlas-needs-adr-0004--accepted-run-after-b1-and-g1)
+where they differ.
 
 ## Context and forces
 
 [GM-18](../specs/guarantee-matrix.md) records that Atlas can dispatch to a
-privileged worker through a gate-free workflow, an ad-hoc job or a job
-handoff. Put the capability that changes or sends data on a dedicated
-least-privilege worker and let operators mark that registry entry. Enforcement
-must cover both job transports and the earlier workflow file push. Atlas
-knows the workflow graph and the registry assertion. The worker's actual
-capabilities and direct access to its daemon are deployment concerns.
+privileged worker through a gate-free workflow, an ad-hoc job or a handoff.
+Deploy the capability that changes or sends data on a dedicated least-privilege
+worker and let an administrator mark its registry entry. Atlas controls workflow
+file pushes and both job transports. The daemon's package and direct access to
+it remain deployment concerns.
 
 ## Decision
 
-### 1. Store an admin-owned registry flag
+### Store an admin-owned registry flag
 
-Add `workers.gate_required`, default false. A dedicated admin setter changes
-it and writes `worker.gate_required_changed` with boolean `{old, new}` in the
-same DB transaction through the chained audit helper. A same-value request
-returns success without an audit change or timestamp rewrite. Upsert, polling,
-routing tags and worker-reported metadata cannot set or clear it.
-After authentication and route RBAC, look up the worker before validating
-the setter body, so an unknown ID returns 404 even with an invalid body.
-On every successful worker deletion, record the old boolean as
-`{gate_required}` in `worker.delete` in the same transaction as deletion
-(question 8).
+Add `workers.gate_required`, default false. A dedicated admin setter changes it
+and appends `worker.gate_required_changed` with boolean `{old, new}` in the
+same transaction. A same-value request succeeds without another audit row or
+timestamp update. Upsert, polling, tags and worker metadata cannot write the
+flag. After auth and RBAC, look up the worker before validating the body.
+Every successful deletion records the prior flag, including false, in an
+atomic `worker.delete` audit. The flag adds no deletion restriction.
 
-Apply the live flag to new file pushes and job dispatches, including on an
-already-started run. Enabling it changes neither existing workflow definitions
-nor running remote jobs. A previously active definition with an unguarded pin
-stays active, but that node fails on its next attempt. An unchanged graph
-and policy may be renamed or demoted to `disabled` or `draft`. Compare
-canonical JSON for the stored and candidate effective graph and policy in
-the same update transaction. Omitted top-level fields inherit the stored
-values, and a null whole policy compares as `{}`. Ignore object key order
-and whitespace, preserve array order, and treat a missing nested key and
-an explicitly stored default as different. New definitions, graph or policy
-changes and transitions into `active` must pass G4 validation (question 3).
-Clearing the flag is audited and permits subsequent ordinary dispatch.
-It does not retry a failed node, restore a cancelled job,
-or undo a request already admitted. For smoke tests, use a guarded workflow or
-explicitly clear the flag.
+Enabling the flag applies to new admissions immediately, including those of
+already-started runs. Admitted work can finish. Definitions are not rewritten.
+An unguarded active pin fails on its next protected admission. Allow metadata
+edits and status changes to draft or disabled when the effective graph and
+policy are unchanged. Compare canonical JSON in the update transaction:
+omitted top-level values inherit the stored values, a null whole policy is
+equivalent to `{}`, object key order and whitespace are irrelevant, and array
+order and nested key presence matter. New definitions, graph or policy changes
+and transitions into active must pass G4 validation.
 
-### 2. Define the structural guard
+For a smoke test, use a guarded workflow or explicitly clear the flag using
+the audited setter. Clearing permits future admissions and schedules no retries.
 
-Use the run's stored `graph_snapshot`. Remove every `human_gate` vertex and
-its incident edges. A worker or manager node passes if both conditions hold
-in the remaining directed graph:
+### Validate the immediate predecessors
 
-1. It is unreachable from the original `graph.start`, counting zero edges
-   from a surviving start. If the start is itself removed, the reachable set
-   is empty.
-2. It belongs to no directed cycle, including a self-loop. A cycle elsewhere
-   is irrelevant to this test, even if reachable from the node.
+For every worker or manager node `W` targeting a marked worker, apply the
+following rule to a validated graph. Use the saved graph for a definition
+check and the run's own `graph_snapshot` at execution. A guarding gate is a
+`human_gate` with valid ADR 0003 `approvers` and `exclude_requester: true`.
+This is a G1 dependency. A legacy gate, a gate without requester exclusion and
+a policy-only iteration approval cannot serve as a guard.
+Use G1's static shape and deciding-role checks on the snapshot. Named users
+are checked on definition validation and approval creation per ADR 0003.
+Dispatch does not resolve the names again after the decision.
 
-Include every remaining edge regardless of its condition. A manager's possible
-routes are the graph's `manager_selected` edges. A fan-out branch can run
-before a sibling gate, so a surviving path to the protected node fails the
-test. The same conservative rule applies through `any`, `quorum` and `all`
-joins even where the runtime threshold would force a gated input. Artifact
-conditions, a manager's current choice, and finite iteration or attempt bounds
-do not erase a possible path or cycle. A policy-only
-`requires_human_after_iterations` approval is a run pause with no gate vertex
-and supplies no structural guard. Disconnected nodes may pass vacuously, but
-the normal engine cannot schedule them. A missing or unusable run snapshot
-provides no authorization for a marked worker.
+1. `W` differs from `graph.start` and has at least one incoming edge.
+2. Either every incoming edge to `W` originates at a guarding gate, or
+   `W` has exactly one incoming edge from a single `all` join. An omitted
+   join mode means `all`, as in the engine.
+3. A guarding join differs from `graph.start`, has at least one incoming
+   edge, and every incoming edge originates at a guarding gate.
 
-The structural check proves that every start-to-node graph path crosses a
-gate and every graph cycle through that node crosses a gate. Normal Atlas
-execution can traverse a gate's outgoing edge only after a recorded
-`approved` or applicable `chosen` decision. `rejected` fails the run and
-schedules no outgoing edge. A chosen branch counts as a positive release of
-that branch, regardless of its authored label. The proposed check relies on
-the existing engine's persisted queue and decision transitions. It does not
-consume a fresh approval per dispatch, infer that a human reviewed the exact
-inputs sent, or require approval of every upstream branch. The scheduling
-example below shows why these are separate guarantees.
+Count all authored edges, regardless of condition or current routability.
+Parallel edges from gates are allowed and contribute one arrival per source
+to an `all` join. A mix of direct gate and join inputs, several join inputs
+to `W`, additional intermediates, or an `any`/`quorum` join in this last
+hop fails. The rule implies both former G4 reachability and cycle properties:
+after deleting the qualifying gates, `W` has no remaining predecessor, or
+only a join that itself has no remaining predecessor. Neither can be the
+start. No start-to-`W` path or cycle through `W` remains. No separate
+reachability or cycle test is needed for G4. Core graph validation still
+requires the existing loop bounds.
 
-The default guard counts any `human_gate`. A recorded decision does not
-establish that someone other than the author or requester reviewed the run.
-Question 5 considers counting only gates with G1 approver assignment and
-requester exclusion.
+After an `approved` or applicable `chosen` decision, the engine can normally
+release the same protected node at most once from that decision. A single
+decision can release several different protected nodes via fan-out. A
+rejection takes no outgoing edge. A conditional edge can prevent a release,
+and an `all` join requires a distinct arrival from each gate, which may span
+different gate visits. An admitted node's inputs or external effects are not
+attested by its approval.
 
-### 3. Authorize the target before work can reach it
+| Graph case | Result and authoring consequence |
+| --- | --- |
+| Gate fan-out | `G→W1` and `G→W2` can both release protected nodes. `G→A→W`, including a gated branch that rejoins at W, fails when A is an ordinary node. Put a qualifying gate after A, or use one qualifying gate per branch into an `all` join that feeds W. A sibling gate cannot authorize a branch that bypasses it. |
+| Joins | Accept `G1,G2→J(all)→W` if J is not the start and this is W's sole incoming edge. Reject `any` and `quorum` even when every upstream is gated or quorum equals the upstream count. Also reject an `all` join fed by ordinary nodes that ran behind gates. Change to a qualifying `all` join or put one qualifying gate after the join. |
+| Manager selection | Reject `M→W` via `manager_selected`, including when M runs after a gate. If W is resolved to a marked worker dynamically, refuse that target at runtime. Route `M→G→W` instead, and use workflow-defined routing on W. `G→M` can admit a manager that itself targets a marked worker. Its output does not grant downstream authority. |
+| Conditional edges | Count a conditional edge from an ordinary predecessor even if the author expects it to be skipped. Qualifying gate choices and other valid conditions on allowed edges can restrict release. An `all` join with a skipped input waits for a matching arrival. Use gate choices or move the condition before the final qualifying gate. |
+| Start and self-loops | Reject W as `graph.start`, even with qualifying incoming edges. Reject J as `graph.start`, since the startup queue would bypass J's gates. Reject W's self-loop and a guarding join's self-loop. Starting at a qualifying gate is allowed, and a loop on such a gate requires a new gate decision on each scheduled visit. |
+| Bounded loops | `G→W→G` and `G→J(all)→W→G` can pass with the existing loop bounds and a new qualifying gate release per ordinary re-entry. A loop ending in an ordinary predecessor, such as `G→A→W→G`, fails even with a one-iteration bound. Put G immediately before W or move each branch's gate next to the guarding join. |
+| Split paths to a protected worker | Reject a gate G branching through ordinary nodes along `G→A→W` and `G→B→C→W` to a protected W, with a conditional return edge `W→G`. One decision can release W twice even if the return edge is skipped. Removing `W→G`, merging A and C at an `all` join before W, or making `W→G` unconditional with a policy bound can avoid that duplicate while leaving W without a qualifying last hop. Put a qualifying gate after convergence and connect it directly to W. |
+| Single-cycle-edge repeat | Reject `G→A→W` with a bounded repeat of A and a conditional `W→G` back edge. A can take its sole edge to W again even if the back edge is skipped. A resettable join fed by ordinary nodes has the same last-hop problem. Move the qualifying gate after the repeating source, or feed the sole `all` join exclusively from qualifying gates. |
 
-`JobManager.submit` is the job-admission backstop, after resolving the actual
-worker/workspace and before creating a conversation or job. A marked worker
-requires a private keyword, proposed as `_gate_guarded=False`, supplied only
-by the workflow engine for the verified node and exact resolved destination.
-Both the API and internal payloads lack this authority. Routing previews and
-routing inside submit reject a winning marked candidate without that
-authorization. Keep the existing precedence and ranking, so Atlas cannot
-silently fall through to a different worker, workspace or conversation.
-For workflow routing, the engine may pass its verified status privately and
-then pin and recheck the destination. For ad-hoc routing and handoffs the
-private status is always false. A conversation/session binding is a routing
-hint and confers no grant. Each continuation follows the same check.
-Refused previews always return 403. In each Atlas process, reserve at most
-one chained denial audit per target worker per 60 seconds, across all
-callers. Use a lock-protected monotonic cache of at most 1,024 live worker
-entries, evict expired entries only, and skip the audit when saturated.
-Restart resets the window (question 9).
+### Recover by persisted visit state
 
-Use the same admission rule for the workflow preflight before
-`_push_files_to_worker` as for job creation. Recheck the live flag at each new
-side-effect admission, including the actual outbound stream/callback dispatch
-after a session-lease wait. Serialize those admissions with the setter to
-define their order. A request admitted before enablement can finish. If a
-file push is admitted before the flip but the subsequent job is refused, any
-written files remain in the existing run/node prefix. Hold no shared runner
-lock during network I/O. Pass the verified status to the job thread only in
-memory and bind it to the pinned worker and workspace. A routing or workspace
-change cannot redirect the push or the submitted job to another target
-under that authorization. An interrupted-run retry resolves the worker again
-and recomputes the guard from the stored graph, using no saved grant.
+After an Atlas restart, apply the same rule to each worker or manager visit
+at a gate-required target, regardless of how it reaches admission
+(`retry_interrupted`, plain resume of a paused run, or startup reconciliation).
 
-For an ad-hoc job with a handoff to an already marked worker, refuse the known
-target before parent creation. Also check the child at its real submit boundary
-for an existing parent, a flag flipped after parent submission, or callback
-recovery. A late denial fails the handoff and leaves the already terminal
-parent outcome intact. An already-created handoff child found on replay can
-be linked without another dispatch.
+- A queued visit with no runtime attempt or job for that visit may use its
+  existing gate release. Keep any ordinary B1 recovery authorization required
+  by the engine.
+- Refuse to replay the visit if an attempt reached `running` or a job exists
+  for it, including a callback-pending job and a running attempt with no
+  recorded job ID. The attempt is sufficient evidence even if the previous
+  network outcome is unknown. A protected retry requires a fresh guarded
+  run. An audited flag clear permits ordinary recovery.
 
-### 4. Keep builder admission and workflow validation distinct
+Store the visit-to-attempt mapping in the existing `workflow_runs.counters`
+JSON under the private `_gate_required_visits` key. For each queued worker or
+manager node key in `current_nodes`, store the visit ID and the associated
+`workflow_nodes.id` values. Use the referenced attempt rows and their job
+links as evidence. The mapping needs no schema migration. Omit the private
+key from `counters` on every public run response, including nested runs.
+Public node responses keep their existing fields.
+Keep the prior attempt reference through reconciliation and requeue, even
+when recovery updates the attempt state from `running` to `interrupted`.
+Identifying a visit by node key alone would confuse a later
+qualifying loop visit with a replay. Persist the association atomically
+when recording the running attempt, before any file push or job creation.
+Carry it across authorization, a flag change and a second crash until the
+visit is consumed and the queue advance is durable.
+A new qualifying gate release creates a new visit. Use prior attempt evidence
+at pre-push, submit and outbound admission. The current attempt's own row
+belongs to its initial admission. The guard and live flag checks still apply.
 
-Enforce admission on the selected builder with source `builder` at submit
-and outbound dispatch. A synchronous submit refusal propagates to
-`AtlasHandler._dispatch` as a typed `WorkerGateRequired` error. When the
-dispatch thread refuses a queued builder, pass the Atlas-owned typed
-refusal to the waiting builder call through a private result, available by
-the time the terminal job is visible. `_run_workflow_builder` raises that
-same typed error before handling generic job failure. `_dispatch` maps it
-to the public 403 before its generic `ValueError` handler. A worker reply
-or arbitrary job error text cannot supply the typed refusal. Builder
-admission failures do not cause retry or local fallback (question 6).
+B1 closes the paused-run replay gap by requiring explicit authorization for
+interrupted work in a paused run after restart. G4 relies on that baseline
+and still must prove that neither plain resume nor explicit retry can replay
+an already-dispatched visit to a marked target, and that a never-dispatched
+visit can use its existing approval.
 
-An unguarded pin in a candidate graph is a workflow validation failure.
-Keep the existing single self-correction for a first generated draft
-rejected with `workflow_worker_gate_required`. Let `/repair` send a stale
-stored or supplied graph with that error to an admitted builder for repair.
-If the final result still fails this check, return the typed 400 and its
-worker and node identifiers. In `_builder_context`, describe `gate_required`
-and add a rule for both worker and manager nodes. A marked worker selected
-directly or through a workspace pin requires a `human_gate` on every path
-from the start and on every cycle through the node. Apply the same advice
-if an unpinned role or automatic route can resolve to a marked worker.
+### Authorize the resolved destination at each admission
+
+Run the same graph validator on direct worker pins and workspace-owner pins
+on definition save and activation, pack preflight, explicit validation and
+AI draft/repair validation, including local repair success. Role-only or
+automatic routes remain resolvable at runtime. A known pin fails with the
+typed validation error below. Validate the final graph after an existing
+AI correction or repair attempt. Include the flag and the immediate-predecessor
+and requester-exclusion rules in `_builder_context`.
+
+At execution enforce the live flag and verify the guard against the run
+snapshot before `_push_files_to_worker`, in `JobManager.submit` before creating
+a job or conversation, and at actual outbound stream/callback admission after
+any session-lease wait. Serialize each admission's live flag read with the
+setter and release the lock before network I/O. A file push admitted before
+enablement may finish while the subsequent job is refused. Keep files in the
+existing run/node prefix. A missing or unusable run snapshot provides no
+authorization, including on retry. A pre-G1 run with no requester stamp
+also provides no authorization. Its graph can contain fields that the old
+engine did not enforce and any approval it already took may have been legacy.
+Check the run's snapshot again at outbound admission. A private engine-only
+argument binds the run and node to the exact
+resolved worker and workspace (or absence of a workspace) through all checks.
+The DB stores no G4 grant. Request JSON, manager output, conversation/session
+bindings and handoff payloads confer no authority.
+
+Keep route precedence and ranking. If the winning target is marked and lacks
+authorization, return a typed refusal and audit it. No fallthrough to a
+different worker, workspace, conversation binding or builder. Preview refusals
+always return 403. Audit every other gate-required refusal, including repeated
+job submits and protected replay refusals. For preview only, keep a
+lock-protected monotonic table of at most 1,024 live
+worker entries per Atlas process. Reserve at most one preview denial audit
+per worker per 60 seconds across all callers, evict only expired entries and
+suppress new entries when saturated. A restart resets the window.
+
+An ad-hoc job with a known marked handoff target is refused before parent
+creation. For an existing parent or a later flag flip, check the child at its
+own submit and outbound boundaries, including callback replay. A late denial
+fails the handoff and keeps the already terminal parent outcome. Replay can
+link an existing child without creating another dispatch.
+
+### Reject a marked workflow builder
+
+When the selected builder must be invoked, enforce the live flag at submit
+and outbound admission. Return typed 403 `worker_gate_required` with the
+worker ID and audit source `builder`. `_run_workflow_builder` propagates
+synchronous refusal directly. For a queued job denied at outbound admission,
+read a private Atlas-owned typed result available when the terminal job is
+visible, and rethrow before wrapping ordinary worker errors. Worker output
+cannot manufacture a policy refusal. No retry, alternate builder or local
+fallback follows a refusal. The independent graph validation error can still
+use the existing single draft-correction attempt or go to an admitted builder
+for repair.
 
 ## Findings from the code
 
-- `atlas/db.py::_migration_009_worker_sync_mode`, `Database.set_worker_sync_mode`,
-  `upsert_worker` and `update_worker_status` provide the precedent for a dedicated
-  column, an audited setter, and explicit write lists that preserve the flag
-  on upsert and poll. `atlas/app.py::_required_permission` grants the existing
-  worker setter only to admins. The sync-mode branch in
-  `AtlasHandler._handle_api` looks up the worker before reading the body
-  and probes before enabling. `Database.set_worker_sync_mode`
-  writes its audit separately. G4 is a policy assertion and needs no
-  capability probe. It can use G2's transaction-local `Database._append_audit`
-  for an atomic flag change and audit row.
-- `atlas/jobs.py::JobManager.submit` has four production entry points:
-  `atlas/app.py::AtlasHandler._handle_api` for `POST /api/jobs`,
-  `atlas/app.py::_run_workflow_builder` for builder-backed AI draft, repair,
-  explain, trigger suggestions and worker suggestions,
-  `atlas/jobs.py::JobManager._start_handoff_locked` for
-  child jobs, and `atlas/workflows.py::WorkflowRunner._reserve_and_submit_job`
-  for worker and manager nodes, including synchronous runs and retry. The
-  builder sends an explicit worker ID but has no workflow gate authority.
-  Role/tag, workspace and conversation routing are branches within submit's
-  `Router.resolve`, not separate submit callers. The public route preview
-  calls the router without submitting. Submit's keyword-only `explicit_id`
-  and `on_created` illustrate the boundary because `POST /api/jobs` forwards
-  the JSON dict as `payload` and neither keyword is read from it.
-- `atlas/app.py::_required_permission` grants `POST /api/routes/resolve`
-  to callers with `jobs.run`. A chained audit for every refusal on that
-  route would give those callers a way to grow the log by polling. Follow
-  the bounded rejection precedent in `AtlasHandler._handle_worker_callback`
-  and the [threat model](../specs/threat-model.md) (question 9).
-- `atlas/app.py::_workflow_builder_worker` selects the first matching role/tag.
-  `_build_workflow_draft` and `_suggest_workflow_triggers` require a builder,
-  so an absent one gives HTTP 400 through `_run_workflow_builder` and
-  `AtlasHandler._dispatch`. `_explain_workflow` and
-  `_suggest_workflow_workers` fall back locally only when no builder is
-  selected. Worker suggestions return an empty list locally when there are
-  no unresolved worker/manager nodes. `_repair_workflow` returns locally if
-  validation already succeeds and otherwise needs a builder.
-  `_attempt_workflow_draft` catches validation `ValueError` for the first
-  draft's correction pass, and `_repair_workflow` catches it when deciding
-  whether to send the graph to the builder. `_run_workflow_builder` uses
-  `WorkflowRunner._wait_for_job` and turns a failed job into
-  `ValueError("workflow_builder job failed: …")`, which `AtlasHandler._dispatch`
-  returns as 400. The builder waiter needs an explicit mapping before that
-  wrapper for the new outbound refusal (question 6).
-- `atlas/app.py::_builder_context` uses `_public_worker` for worker entries,
-  so the proposed flag would already reach the prompts. Its worker and
-  manager rules cover routing and vocabulary, with no gate requirement.
-  Add the structural rule to those entries so the builder knows how to
-  use the flag when generating or repairing a graph.
-- `atlas/router.py::Router.resolve` returns explicit workspace, explicit
-  worker, or existing conversation binding before `_rank_candidates`.
-  In ranked routing a role filters candidates (including matching worker
-  tags), while requested tags are a score bonus. Checking only
-  `_rank_candidates` would miss the earlier branches. Some ad-hoc tag
-  requests can still select an unmarked winner with existing scoring.
-  `JobManager._record_session` persists primary bindings for stream and
-  callback jobs. A handoff child never repoints that binding. The setter
-  does not remove bindings. A later use of a binding to a marked worker
-  must be refused if the caller lacks workflow authorization.
-- `atlas/workflows.py::WorkflowRunner._prepare_worker_node_payload` pins
-  the routed worker. `_execute_run` checks budget and deadline ahead of
-  `_push_files_to_worker`, which writes to `/v1/inputs`. It does that outside
-  the runner lock and before `_reserve_and_submit_job`. A guard in submit
-  alone would arrive too late to protect the workspace. The later submit
-  resolves the payload again and explicit workspace takes precedence over
-  explicit worker, so guard, push and dispatch must verify the same target.
-  Put the live gate check beside the existing pre-push checks and retain
-  the submit and outbound checks. `_validate_manager_decision` also calls
-  `_prepare_worker_node_payload` to check proposed outgoing actions before
-  scheduling. That preflight cannot stand in for admission at dispatch.
-- `atlas/jobs.py::JobManager._start_thread`, `_run`,
-  `_run_callback_dispatch` and `_dispatch_callback` start the stream or
-  callback job asynchronously after submit. `_run` reloads the worker and
-  can wait on a session lease, so submit-time state alone cannot cover a
-  later flag flip. Finishing a callback, accepting its retransmission or
-  reaping it does not dispatch the original job. The stream completion
-  and callback apply/replay paths can call `_maybe_start_handoff`, where
-  the child goes through submit again. `reconcile_jobs` fails orphaned
-  jobs and leaves legitimate callback-pending jobs for delivery/reaping.
-  `WorkflowRunner.reconcile_runs` and `resume_run(retry_interrupted=True)`
-  can requeue a node and create a **new** job through the engine. The existing
-  `workflow.recovery_retry_authorized` audit predates G2 and records
-  permission to retry. G2 added the audits in `WorkflowRunner.pause_run`,
-  the plain-resume branch of `resume_run`, and `cancel_run`.
-  A retry still goes through G4 admission. The general
-  `_run_graph_policy` fallback can load a live definition for old rows.
-  Those rows cannot prove a G4 guard from the run's snapshot.
-- `atlas/workflows.py::validate_workflow_references` already checks pinned
-  workers and workspace ownership. API create, update (including
-  activation) and validate pass through `atlas/app.py::_validate_workflow_payload`.
-  AI draft validation uses that path too, and `_suggest_workflow_workers`
-  calls the reference check separately. `atlas/packs.py::_validate_pack_references`
-  calls it before writes with `allow_unresolved_roles=True`. Reuse that
-  seam for worker **and workspace** pins on worker/manager nodes. Keep
-  role-only pack portability and resolve those picks at runtime. The
-  pack wrapper currently flattens `ValueError`. Preserve the new typed
-  validation error through it.
-  `AtlasHandler._handle_api` always validates the effective stored graph
-  on workflow PUT, including disable/draft and rename requests.
-  Adding the G4 check without the question 3 exemption would reject these
-  requests after a flag flip. `Database.update_workflow_definition` encodes
-  supplied graph and policy fields with `encode_json`, which preserves
-  object key order. Compare canonicalized values for the exemption.
-- `atlas/app.py::ROLE_PERMISSIONS` grants operators `workflows.manage`,
-  `workflows.run` and `approvals.decide`. The approval handlers and
-  `atlas/workflows.py::WorkflowRunner._pending_approval_context` require
-  no distinct author, requester or reviewer today. An operator can write
-  the workflow, start it and approve its gate.
-- `atlas/workflows.py::_cycle_edges` marks cycles in the full graph.
-  `_schedule_node` can requeue a completed target on arrival along a cycle
-  edge. In this example, worker `W` lies on a cycle through the start gate
-  `G`. One release fans out through `G→A→W` and `G→B→C→W`, with no join.
-  Both incoming edges to `W` are cycle edges and are taken during the same
-  release. `W` completes after `A→W` and before `C→W` arrives.
-  The back edge `W→G` has condition `max_iterations_below` with
-  `node: W, max: 1`, so `_evaluate_condition` skips it after the first
-  visit. `W` passes the proposed structural test, and the real
-  `WorkflowRunner._execute_run` dispatches `A, B, W, C, W` after one
-  approval. Each of these controls limits the first release to one `W`
-  dispatch:
-
-  - Removing `W→G` makes both incoming edges acyclic, so `_schedule_node`
-    ignores the second arrival at completed `W`.
-  - Converging `A` and `C` on an `all` join with one edge to `W` produces
-    `A, B, C, W`. The join waits for both inputs.
-  - Making `W→G` unconditional, with a policy iteration bound, queues
-    `G` before the second `W`. Dispatches are `A, B, W, C`, then
-    `_wait_for_human` parks the queued `W` behind the next gate round.
-
-  A recovery retry can also reuse the interrupted node's queue position.
-  Question 2 weighs graph-shape restrictions and durable provenance.
-- `atlas/db.py::Database.delete_worker` blocks deletion when any job
-  references the entry. Otherwise it deletes the row and emits
-  `worker.delete` without details, in a separate transaction.
-  `Database.upsert_worker` accepts a caller-supplied ID
-  and emits `worker.upsert`. Deleting a marked entry with no job history
-  and registering it again under the same ID would reset the flag to
-  false, with only those two lifecycle audits unless G4 records its value.
+- `atlas/db.py::_migration_009_worker_sync_mode`,
+  `Database.set_worker_sync_mode`, `Database.upsert_worker` and
+  `Database.update_worker_status` provide the setter and explicit-write-list
+  precedent. `atlas/app.py::_required_permission` makes the existing setter
+  admin-only, and `AtlasHandler._handle_api` looks up the worker before reading
+  the body. `atlas/app.py::_public_worker` projects worker rows across public
+  routes. It must explicitly normalize the new flag to JSON boolean. G4 needs
+  no worker probe and uses `Database._append_audit` in the flag transaction.
+- `atlas/router.py::Router.resolve` checks explicit workspace, explicit worker
+  and conversation binding before `_rank_candidates`. Role filters and tag
+  scoring operate in the ranked path. Apply the check to the final target for
+  every path. `atlas/jobs.py::JobManager._record_session` persists bindings
+  for stream and callback jobs. A binding can outlive flag enablement.
+  `atlas/app.py::_required_permission` grants preview to `jobs.run`.
+  Its repeatability motivates the bounded audit, following the precedent in
+  `AtlasHandler._handle_worker_callback`.
+- `atlas/jobs.py::JobManager.submit` is called by the public jobs handler,
+  `atlas/app.py::_run_workflow_builder`,
+  `JobManager._start_handoff_locked` and
+  `atlas/workflows.py::WorkflowRunner._reserve_and_submit_job`.
+  Its keyword-only `explicit_id` and `on_created` illustrate how engine-only
+  context is kept separate from the public payload.
+  `WorkflowRunner._prepare_worker_node_payload` pins the route.
+  `_execute_run` pushes inputs before submit, and submit resolves again with
+  workspace precedence. Bind and verify both IDs so push, submit and outbound
+  use the same target. `JobManager._start_thread`, `_run`,
+  `_run_callback_dispatch` and `_dispatch_callback` show the async dispatch
+  and session wait that make a later flag recheck necessary.
+- `atlas/workflows.py::WorkflowRunner._validate_manager_decision` restricts
+  proposals to graph outgoing edges and preflights their routes through
+  `_prepare_worker_node_payload`. `_parse_manager_decision` reads a node key,
+  artifact keys and instructions, so the manager selects a graph route while
+  the target node's authored routing fields determine its worker. The engine
+  records selected nodes and stores
+  manager actions for worker targets. `_execute_run` evaluates
+  `manager_selected` in `schedule_outgoing`. None of those operations grants
+  a protected target. Runtime admission must re-resolve and validate the winner
+  even after manager preflight.
+- `atlas/workflows.py::WorkflowRunner._create_run` seeds `current_nodes` with
+  `graph.start` and `_initial_join_states` initializes a start join as ready.
+  `_execute_run` takes the queue head directly. G4 therefore excludes both a
+  protected start and a start serving as its guarding join. Ordinary
+  `validate_workflow_graph` and `_has_loop_guard` still validate loop bounds.
+- `atlas/workflows.py::WorkflowRunner._continue_human_gate_decision` takes
+  outgoing edges in one batch after the atomic pending decision, uses
+  `_schedule_node`, then persists the queue. A new gate visit creates an
+  attempt-qualified approval in `_execute_run`. `reject_approval` schedules
+  no outgoing edges. `_schedule_node` deduplicates a ready target and counts
+  distinct upstream IDs for a join. `_cycle_edges` marks a static edge cyclic
+  even when the return edge is skipped at runtime. When a cyclic input reaches
+  a completed target, `_schedule_node` clears completion and resets a join's
+  arrival list before adding the new source. A guarded join emits edges once
+  per completion in `_execute_run`. Therefore, during one decision batch, a
+  direct W can be queued at most once, or the sole qualifying join can record
+  the approving gate once and queue at most one visit. After that W or join
+  executes, every ordinary requeue of W or refill of that join needs another
+  qualifying gate decision. The start rule rules out any initial synthetic
+  arrival.
+- The former reachability/cycle rule admitted `G→A→W`,
+  `G→B→C→W`, `W→G` with `max_iterations_below` on W's back edge
+  (`node: W, max: 1`). The engine dispatched A, B, W, C, W after one
+  approval: W completed before C's static cycle-edge arrival. Removing the
+  back edge made C's arrival acyclic and yielded one W. An `all` join fed
+  by A and C also yielded one W. An unconditional back edge with a policy
+  iteration bound put a new pending G before the second W. The new
+  predecessor validator rejects all four graphs. The single-incoming-edge
+  variant is also possible under the former rule: on `G→A→W`, order
+  `A→W` before a bounded `A→A` repeat and give W the same conditional back
+  edge. One G decision runs A, W, A, W. W's sole incoming edge stays
+  cyclic in `_cycle_edges`, though its back edge is skipped in both visits.
+  G4 rejects the ordinary predecessor A.
+- `atlas/workflows.py::WorkflowRunner.reconcile_runs` identifies incomplete
+  runtime attempts and queued worker/manager entries in active runs. It skips
+  paused runs. In the paused-run replay gap, `WorkflowRunner.resume_run`
+  follows its plain paused path and `_execute_run` revisits persisted
+  `current_nodes` after a restart without a recovery event or retry authorization,
+  so one gate decision can produce two jobs for the same visit. For a run in
+  `recovery_required`, explicit retry
+  also requeues a visit without a new gate decision. `_execute_run` writes
+  the running `workflow_nodes` attempt before any push or submit.
+  `_reserve_and_submit_job` links the job via `Database.update_workflow_node`
+  using `JobManager.submit`'s `on_created` callback before job dispatch starts.
+  `atlas/jobs.py::JobManager.reconcile_jobs` preserves valid callback-pending
+  work. Callback completion/reaping does not resend it. This is why the
+  protected recovery check also applies after a queue wait.
+  `WorkflowRunner._run_graph_policy` can fall back to a live definition on
+  older rows, which does not establish a G4 guard. A pre-G1 snapshot alone is
+  also insufficient. `atlas/workflows.py::workflow_graph_warnings` can report
+  unrecognized fields without rejecting the definition. ADR 0003 adds a
+  requester stamp to every new run and leaves historical values null.
+- `atlas/workflows.py::validate_workflow_references` already checks worker pins
+  and workspace ownership. It is reached by
+  `atlas/app.py::_validate_workflow_payload` and
+  `atlas/packs.py::_validate_pack_references`. Pack preflight allows
+  unresolved roles and currently flattens `ValueError`. Preserve the G4
+  typed error there. Workflow PUT always validates the effective stored graph
+  today. Exempt only the G4 check for the allowed unchanged updates and
+  compare against the actual row being updated. `atlas/db.py::Database.update_workflow_definition`
+  uses `encode_json`, which preserves object order, so compare parsed,
+  canonicalized values.
+- In `atlas/app.py`, `_workflow_builder_worker` selects the first role/tag
+  match. `_run_workflow_builder` wraps terminal failures as ordinary 400s.
+  `_build_workflow_draft` and `_suggest_workflow_triggers` need a builder.
+  `_explain_workflow` and `_suggest_workflow_workers` have local paths when
+  no builder is selected, and worker suggestions can return empty without
+  invoking one. `_repair_workflow` can return locally after successful validation.
+  `_attempt_workflow_draft` and `_repair_workflow` use validation failures for
+  correction. Separate those paths from a typed builder admission refusal.
+  `_builder_context` already projects public worker rows.
+- `atlas/db.py::Database.delete_worker` blocks deletion when a job references
+  the worker. Otherwise it deletes and separately audits with no details.
+  `Database.upsert_worker` accepts a caller-supplied ID, so deletion followed
+  by reuse can reset the flag. Include the prior flag in the delete transaction.
 
 ## API and schema
 
-- Add `POST /api/workers/{worker_id}/gate-required` (`admin`).
-  The closed JSON request is `{gate_required: boolean}`, with the key
-  required. Return HTTP 200 `{worker: Worker}` through the same
-  `atlas/app.py::_public_worker` serializer used by list, detail, poll,
-  upsert, route preview and sync-mode. Emit Boolean `true` for marked
-  entries and omit the field for unmarked entries on all of these paths,
-  including the setter. A missing field, extra field, wrong type or
-  malformed body returns HTTP 400 `{error:"invalid_gate_required"}`.
-  Look up the worker before reading or validating the body. An unknown
-  worker returns HTTP 404 `{error:"not found"}` even with a malformed
-  body. Authentication and permission checks run first and use the
-  existing 401 `unauthorized` and 403 `forbidden` bodies.
-- Add an optional boolean `gate_required` to OpenAPI's public `Worker`
-  schema. Clients read absence as false (question 7). Existing
-  `WorkerInput` and poll requests
-  gain no writable field. Supplying the name to upsert cannot change the flag.
-- `DELETE /api/workers/{worker_id}` keeps its existing response. Every
-  successful delete writes `worker.delete` with the prior boolean
-  `{gate_required: true}` or `{gate_required: false}` in the deletion
-  transaction. The existing job-history restriction still applies.
-- `POST /api/jobs` (202 `{job}`) and `POST /api/routes/resolve` (200
-  `{worker,workspace,reason,thclaws_session_id}`) retain their success
-  contracts. The new refusal is HTTP 403
-  `{error:"worker_gate_required", worker_id}` via a typed error.
-  Request JSON gains no authorization field. Audit each refusal once as
-  `worker.gate_required_denied` with resource type `worker`, target ID
-  and detail `{source}`, using `job | route_preview | workflow | handoff | builder`,
-  and include `run_id` and `node_key` when known. For `route_preview`, reserve
-  at most one row per target worker per 60 seconds across all callers in the
-  Atlas process, with the 1,024-entry cap above. Suppression leaves the 403
-  response unchanged. Use the request actor or inherited worker/recovery
-  actor. A background refusal records the
-  same stable code string, `worker_gate_required`, in the existing node,
-  job or handoff error field. A handoff also keeps its existing failure event
-  and audit path. Asynchronous workflow start and resume keep their 202
-  contracts, and downstream node/run failure follows existing error and
-  `stop_on_first_failure` rules.
-- If the selected builder is marked, any endpoint that needs to invoke it
-  returns HTTP 403 `{error:"worker_gate_required", worker_id}` and the
-  refusal is audited with source `builder`. Apply this to
-  `POST /api/workflows/draft`,
+- Add admin-only `POST /api/workers/{worker_id}/gate-required`. Its closed
+  request is `{gate_required: boolean}`. Success is HTTP 200 `{worker: Worker}`.
+  Missing/extra fields, wrong types and malformed bodies return HTTP 400
+  `{error:"invalid_gate_required"}`. An unknown worker returns HTTP 404
+  `{error:"not found"}` even with an invalid body. Authentication and route
+  RBAC come first and retain their existing 401/403 bodies.
+- Add required boolean `gate_required` to the public OpenAPI `Worker` schema.
+  Serialize both true and false on every Worker response through the shared
+  serializer, including list, detail, create/upsert, single and bulk poll,
+  route preview, sync-mode and the new setter. Worker write schemas gain
+  no field on existing routes. `DELETE /api/workers/{worker_id}` keeps its
+  response and existing job-history restriction. Each successful delete
+  includes `{gate_required: boolean}` in the chained audit detail.
+- Existing `POST /api/jobs` success (202 `{job}`) and
+  `POST /api/routes/resolve` success (200
+  `{worker,workspace,reason,thclaws_session_id}`) retain their envelopes.
+  Refuse a marked winner without authority with HTTP 403
+  `{error:"worker_gate_required", worker_id}` via typed `WorkerGateRequired`.
+  Append `worker.gate_required_denied` against the worker with `{source}`,
+  using `job | route_preview | workflow | handoff | builder`. Include `run_id`
+  and `node_key` when known. Preview dedup and saturation affect audit only.
+  Use the request or inherited actor. A background refusal uses the stable
+  code `worker_gate_required` in the existing node, job or handoff error
+  field. For refusal of an already-dispatched visit after restart, use
+  `worker_gate_required_recovery_replay` in that field. Append the same
+  `worker.gate_required_denied` action with `source: "workflow"`,
+  `reason: "recovery_replay"`, the run ID and node key, and the prior runtime
+  attempt and job IDs when known. The reason distinguishes it from an
+  ordinary missing-guard refusal. Workflow start/resume retain the existing
+  202 success envelope and B1's explicit-authorization rejection. Downstream
+  failure follows existing `stop_on_first_failure` handling. Handoff keeps its existing
+  failure event/audit.
+- A builder admission refusal returns the same typed 403 and is audited with
+  `source: "builder"` on `POST /api/workflows/draft`,
   `POST /api/workflows/{workflow_id}/suggest-triggers`,
   `POST /api/workflows/{workflow_id}/explain`,
-  `POST /api/workflows/suggest-workers` with unresolved nodes, and
-  `POST /api/workflows/{workflow_id}/repair` when validation needs AI
-  repair. For both submit and outbound refusals the typed error reaches
-  `AtlasHandler._dispatch`, with `_run_workflow_builder` translating the
-  private terminal refusal result before the generic job failure case.
-  The existing local success paths and no-builder handling continue to
-  apply when they already would have been selected. A flagged selection
-  does not trigger local fallback
-  or a different builder (question 6).
-- A pinned unguarded worker or manager fails save, validation, activation
-  or import with HTTP 400
-  `{error:"workflow_worker_gate_required", worker_id, node_key}`.
-  This applies to `POST /api/workflows`, `PUT /api/workflows/{workflow_id}`,
-  `POST /api/workflows/{workflow_id}/validate`, and `POST /api/packs/import`,
-  plus callers of the same validation helper. On PUT, exempt only updates
-  with unchanged effective graph and policy and no transition into
-  `active`. Compare canonical JSON with sorted object keys, ignoring
-  whitespace and preserving array order. Omitted top-level values inherit
-  the stored values and a null whole policy compares as `{}`. A nested
-  key's absence differs from an explicit default. The exemption includes
-  metadata edits and status-only demotions, including when the payload
-  repeats the stored graph and policy. Skip only the new G4 check for these
-  updates. Evaluate the exemption against
-  the stored definition being updated so a concurrent edit cannot make a
-  bypassed PUT into an activation or graph change. The workflow definition and
-  pack JSON schemas require no additional fields. Existing workflow
-  and pack success envelopes, pack format version and signing are preserved.
-  The first generated draft and the `/repair` candidate may take their
-  existing correction path on this validation error. Return the typed 400
-  for a final draft or repair result that still has an unguarded pin.
-  No CLI command or flag is added.
+  `POST /api/workflows/suggest-workers` when it invokes the builder, and
+  `POST /api/workflows/{workflow_id}/repair` when AI repair is needed.
+  Existing local-success and no-builder behavior still applies when those
+  paths are selected before any invocation. Map the typed error in
+  `AtlasHandler._dispatch` ahead of the generic 400.
+- A pin that fails G4 validation gives HTTP 400
+  `{error:"workflow_worker_gate_required", worker_id, node_key, reason}`.
+  The stable reasons are `node_is_start`, `missing_incoming_edges`,
+  `invalid_predecessor`, `guard_join_is_start`,
+  `guard_join_missing_incoming_edges`, and `guard_gate_requires_approvers_and_exclusion`.
+  Check start, then edge presence and predecessor shape, then the guarding
+  gates' qualification. Use `invalid_predecessor` for mixed sources, an
+  invalid join mode, an ordinary last hop or any ordinary source into a
+  guarding join. Apply G1's own validation to malformed supplied selectors.
+  The G4 code covers `POST /api/workflows`, `PUT /api/workflows/{workflow_id}`,
+  `POST /api/workflows/{workflow_id}/validate`, `POST /api/packs/import`
+  and invalid final draft/repair results. On PUT skip only this G4 check
+  for an unchanged effective graph and policy with no transition into active.
+  Validate independently against the snapshot during workflow admission.
+  No additional G4 fields in the workflow or pack format and no new CLI option.
 
 ## Migration and compatibility
 
-The current `MIGRATIONS` tail is `_migration_018_audit_chain`. G1 takes
-**019**. Append G4 as **020**, adding
+G1 adds **019** after `atlas/db.py::_migration_018_audit_chain`; G4 adds
+**020**, before parked G3's **021**. Idempotently add
 `workers.gate_required INTEGER NOT NULL DEFAULT 0 CHECK (gate_required IN (0, 1))`.
-Use an idempotent add-column step. Existing workers and newly registered
-workers start at false. Persist no job or workflow grant.
+Existing workers and newly registered IDs start at false. Store no workflow
+or job grant. The G4 definition guard consumes G1 fields and snapshots.
 
-For an unmarked worker, the existing route selection, request payloads
-to the worker, and public response shape remain byte-for-byte compatible
-apart from existing dynamic values. Polling, collection, callback
-completion and sync-mode keep their contracts. The guarantee takes effect
-when the operator marks the entry. Existing active definitions are not
-rewritten on enablement.
+Successful API envelopes and existing Worker fields keep their current
+bytes, apart from existing dynamic values. Every Worker gains the boolean
+even for an unmarked worker or migrated row. For unchanged, allowed uses,
+existing route ranking, request bodies, worker payloads, callback and
+collection contracts, polling and sync probes stay as today. Keep workflow
+and pack success envelopes, pack version and signing. The ignore-on-upsert
+behavior for the new response field preserves existing upsert request
+handling. Existing runs and definitions are kept when a flag is enabled.
 
 ## Alternatives considered
 
-- **Use a tag or worker capability.** Upsert replaces tags and polling
-  overwrites metadata. The assertion belongs to the Atlas administrator.
-- **Require a gate only in workflow validation.** This misses old active
-  definitions, changes to the flag, dynamic routing, ad-hoc jobs and handoffs.
-- **Enforce only at submit.** This leaves the pre-submit file push and a
-  queued job's later network request outside the flag's live boundary.
-- **Reuse workspace sync as the boundary.** The file handoff uses
-  `/v1/inputs` independently of `sync_mode`.
+- **Worker tag or capability:** upsert replaces tags and polling overwrites
+  worker metadata. Protection is an Atlas admin assertion.
+- **Reachability and cycles alone:** a possible gated path proves too little
+  about the scheduler's actual arrivals, as both repeat cases show.
+- **Definition validation alone:** misses older definitions, flag changes,
+  dynamic routing, ad-hoc jobs and handoffs.
+- **Submit-only enforcement:** misses file pushes and a later flag flip
+  before the actual outbound request.
+- **Workspace sync as the boundary:** `/v1/inputs` file handoff is independent
+  of `sync_mode`.
 
 ## Threat-model delta and scope
 
-Trust the registry administrator to flag every Atlas entry that reaches the
-protected daemon and to deploy and isolate the intended worker package.
-Trust the stored graph snapshot and Atlas engine state for graph and
-decision provenance. An admin with registry access can explicitly clear
-the flag and leaves an audit trail. A request to an unmarked alias of the
-same daemon or direct access through worker APIs is outside the guarantee.
-An admin can also delete a marked worker with no job history, then reuse
-its ID with the flag reset. The prior flag in `worker.delete` lets audit
-readers identify the loss of protection even when the ID is reused.
-Preview denial auditing is bounded per process because callers with
-`jobs.run` can repeat preview requests without creating work. Repeated
-or over-capacity refusals may leave no additional audit row.
-With a legacy gate, an operator can author, start and release their own
-run. G1 selectors and requester exclusion can separate those duties for
-an identified requester, subject to the chosen G1 override rule.
-The gate covers Atlas job dispatch and workflow file writes. Polling, sync
-probes and collection of already-dispatched work retain their own boundaries.
+Trust the registry administrator to flag every Atlas entry for the protected
+daemon and to isolate the package. Trust the run snapshot and Atlas queue and
+decision state. Audited admin clear or deletion can remove protection. On ID
+reuse the deletion's prior flag identifies that reset. Direct daemon access
+and unmarked aliases are outside the guarantee. Only route-preview denial
+auditing is bounded. The owner **accepted the risk** on 2026-12-01 that an
+authenticated, identified caller can grow the audit log with repeated
+refusals, including `POST /api/jobs`. Record every non-preview denial because
+attempts to act without authority are evidence.
 
-Per-tool approval, verification of the actual daemon package, worker
-sandboxing, and reversal of external side effects are outside G4. The
-agent-builder follow-up belongs in that repository.
-`agent-builder/forge/atlas_export.py` already reports
-`isolated_daemon_required` for T2. Have its registration output call the
-admin setter on the registered worker ID, before use. Atlas consumes
-neither deployment metadata nor the T2 label as authorization.
+A guarding gate requires G1 eligibility and requester exclusion. A recorded
+requesting account, including an admin, cannot decide or override. Every
+ordinary decision needs an eligible Atlas account and current permission.
+The only exception is ADR 0003's real, non-excluded admin override with
+explicit opt-in and a valid reason. Trigger-started runs have a system
+requester, so no person is excluded. They still require a G1 eligible approver
+for ordinary review or the same audited override. The creator is visible on
+the run for information only. The rule does not separate authorship, prove
+personal identity behind a relayed or ID-less start, or certify the data
+sent to the worker.
+
+G4 covers Atlas-mediated job dispatch and workflow file writes. Polling,
+sync probes, completion of admitted work, per-tool approval, daemon
+verification, worker sandboxing and reversal of side effects have separate
+boundaries. The agent-builder registration follow-up belongs in that repo.
+Its `forge/atlas_export.py` T2 `isolated_daemon_required` metadata should
+lead to an admin setter call on the registered Atlas worker before use.
 
 ## Consequences
 
-- A flagged worker rejects unguarded Atlas file writes and dispatches as
-  soon as the flag takes effect. Incompatible definitions remain editable
-  for metadata and can be disabled while their execution paths are repaired.
-- Marking the selected builder can interrupt AI authoring. Existing local
-  authoring paths remain available where they already applied. An admitted
-  builder can repair a stale graph, with a typed 400 if the result still
-  has an unguarded pin.
-- Refused previews always return 403. Repeated refusals share an audit
-  window and new targets may be omitted while the cache is full.
-- The structural rule accepts guarded loops and fan-out. A single release
-  can authorize multiple dispatches, and a legacy gate can be self-approved.
-  Deletion and re-registration can reset protection and leave an audit record.
+- Flagging takes effect at the next admission. Stale definitions can still be
+  annotated or demoted while their graphs are repaired.
+- Authors must move a qualifying gate next to the protected operation or
+  use one gate-only `all` join. Existing safe graphs with more intervening
+  routing steps can require rewrites. Fan-out lets one decision dispatch
+  several distinct nodes pinned to the same marked worker. After restart,
+  an already-dispatched visit to a marked target requires a fresh guarded run.
+- Marking the selected builder causes an audited policy error when invoked.
+  The supported smoke-test paths are a guarded workflow or an audited
+  flag clear.
+- Every public Worker has a boolean flag. Deletion keeps its existing
+  availability and records the prior value. Every refused preview returns
+  403, and repeated or over-capacity previews can share or omit audit rows.
 
 ## Enforcement and guarantee matrix
 
 Add `scripts/check_gate_required.py` to the compile and run lists in
-`scripts/gate.sh`. Use a temporary DB, ephemeral Atlas port and separate
-mock normal and protected workers. Test explicit, workspace, role/tag,
-conversation/session and preview refusal, builder submission, workflow
-worker/manager dispatch, preconfigured and late handoffs including callback
-replay, and interrupted-run retry. Assert that refused cases send neither a
-file nor a job request to the protected target and leave a chained audit row
-except when preview audit suppression applies. Check repeat previews across
-actors, concurrent requests, saturation without early eviction, and expiry.
-All preview refusals still return 403.
-Cover a guarded approve and choice, rejection, a bypass branch through a
-join, a conditional manager path, a gate-free loop including a self-loop,
-policy-only approval, and the multiple-dispatch scheduling example and its
-three controls. Test save, status-only activation, rename and demotion after
-enablement, pack import, migration, restart, upsert, poll, and a synchronized
-flag flip while a dispatch is queued. Exercise every builder endpoint and its
-local path where applicable. Force an outbound builder refusal after submit
-and assert 403 without retry or fallback. Check the gate rule and flag in the
-builder context, one correction on an invalid first draft, repair of a stale
-stored graph, and the typed 400 for a final unguarded result. Test unchanged
-PUTs with reordered object keys and reject a stale unguarded definition on
-activation or on graph or policy changes, including an explicit nested
-default replacing absence. Check setter lookup-before-body precedence, public
-flag serialization, and rollback of the flag when its chained audit append
-fails. Check the prior `true` and `false` values in chained deletion audits,
-atomic rollback when the delete audit fails, and re-registration with false.
+`scripts/gate.sh`. Use a temporary DB, an ephemeral Atlas port, separate
+normal and protected mock workers, real user bearers and the loopback bypass
+off. For refused operations assert zero file or job network calls to the
+protected target, stable errors and chained audits, subject to the preview
+dedup rule.
 
-Mutation-test accepting the private flag from JSON, dropping the cycle
-test, moving authorization after the file push, bypassing the handoff
-check, using the live graph instead of the snapshot on retry, and skipping
-the live-flag read after the queue/session wait. Also run separate mutations
-that exempt activation on PUT, exempt a changed graph on PUT, exempt a changed
-policy on PUT, allow the marked builder, flatten an outbound builder refusal
-to generic 400, allow a marked route preview, allow a marked session-binding
-target, emit an unbounded preview audit, move the setter audit outside the
-transaction, and omit the old flag from `worker.delete`. Each must turn the
-gate red.
+| Case | Mutation the check must catch |
+| --- | --- |
+| Refuse the winning marked explicit, workspace, ranked role/tag and session-bound route, with an eligible lower-ranked worker available. Check ad-hoc, preview, workflow runtime, early/late handoff and callback replay. | Skip the winner, bypass any route or handoff path, or accept the private context from JSON. |
+| Exercise every graph row above and both repeat traces as baseline scheduler controls. For `G→A→W`, `G→B→C→W` and `W→G`, also test removing `W→G`, merging A and C at an `all` join before W, and making `W→G` unconditional with a policy bound. Cover graph start with incoming edges, guarding join as start, empty inputs, both self-loops, mixed or multiple join predecessors, conditional bypass and a legal bounded gate loop. Check approve, choose, reject, fan-out and distinct join arrivals through cyclic reset. Assert one ready entry per target after a decision batch with parallel edges. | Accept empty or invalid predecessors, count a condition as deleting an edge, omit either start check, allow any/quorum or diluted join guards, or remove ready-queue or join-arrival deduplication. |
+| Check status-only activation, new draft/active saves, explicit validation, worker/workspace pins, pack preflight and AI draft/repair including local repair. Exercise a dynamic manager selection to a protected worker and a protected manager admitted after a qualifying gate. Use a snapshot different from the current graph, a missing snapshot and a pre-G1 run with inert selector fields. | Skip any validation entry point, flatten the typed error, drop admission for manager or workspace pins, trust a live graph, accept a pre-G1 guard, or authorize from a saved boolean. |
+| Verify qualifying gates require G1 approvers and exclusion, including named or role selectors. Reject legacy and iteration gates and gates with exclusion missing/false. Refuse the direct requester even via admin override. For trigger starts a system requester excludes no creator and the public run shows the creator. | Accept legacy or non-excluding gates, allow requester override, or treat a trigger creator as the requester. |
+| Set the flag with jobs already admitted, queued, or waiting on a lease (stream/callback), and between file push and submit. Check live effects, old flags after restart, and reorder keys on metadata/demotion PUTs. Graph/policy changes and activation must fail on an unguarded pin. | Move authorization after push, remove live outbound recheck or change its order with the setter, revoke admitted work, block a valid metadata/demotion PUT, or exempt a changed graph, changed policy or activation. |
+| Restart with a queued protected worker or manager visit with no attempt or job. Drive it through reconciliation and authorized resume as applicable, and through plain resume of a paused never-dispatched visit. It uses the existing approval and dispatches once. Repeat a restart before its first attempt. Then verify a new qualifying release of a previously visited node can dispatch. | Deny solely because of recovery origin, borrow another visit's attempt evidence, or carry the denial into a new gate-released visit. |
+| Restart after a protected worker or manager attempt reached running. Cover a jobless attempt, a callback-pending job and a finished job with a stale ready entry for the same visit. With pause + restart, plain resume requires B1 authorization and makes zero requests. Explicit retry hits the G4 replay code and audit detail without a file or job request. Exercise a second crash after requeue, ordinary unmarked retry and a flag flip before outbound. At shared admission also assert replay refusal from persisted evidence without a retry-origin marker. | Restore the paused plain-resume bypass, enforce G4 only for `retry_interrupted`, erase prior attempt evidence on requeue or second startup, key only on job ID, exempt an admission boundary, or drop the replay code or audit reason. |
+| Smoke-test through the ordinary API, a guarded workflow and an audited flag clear. | Add an ad-hoc exception or clear the flag without audit. |
+| Exercise all builder endpoints that require invocation, submit and queued outbound refusals, no alternate or fallback after refusal, the normal local paths and the allowed repair/draft correction. Worker text cannot supply a policy refusal. | Allow a marked builder, flatten an outbound denial, retry or fall back after refusal, or treat worker error text as authoritative. |
+| Assert true and false on every Worker response, migration defaults, upsert/poll preservation, same-value setter, lookup-before-body and atomic flag audit. Delete both flag values, assert rollback on audit failure, preserve the job-history restriction, and reuse an ID with false. | Omit false, emit an integer, let input/poll edit it, change setter ordering, split flag/delete from audit, omit the old flag, or make the flag alone block delete. |
+| Repeat and race previews across actors for the same/different workers, through expiry, saturation without early eviction and restart. Each refusal returns 403. | Allow the marked preview, audit every request, key by actor, exceed capacity, evict live entries or suppress the 403. |
+| Repeat refused `POST /api/jobs` and other non-preview denials for the same marked worker, including a worker with a full preview window. Count one chained audit per refusal. | Apply preview limits or deduplication to any non-preview refusal. |
 
-On G4 delivery, narrow GM-18 to marked workers and Atlas-mediated dispatch
-at structurally guarded nodes under the existing decision state machine.
-Move that scoped claim from `not-guaranteed` to `enforced-atlas`. GM-06
-and GM-07 remain `enforced-atlas` and gain the setter/refusal evidence.
-GM-16 stays `not-guaranteed` and GM-26 stays `enforced-worker` with its
-existing built-in filter limits. Update OpenAPI, both API references,
-both concepts and the threat model on delivery. `scripts/check_docs.py`
-requires every matrix row to be cited in both status docs in identical
-EN/TH citation order.
+Every mutation must turn the gate red before restoring a green run.
+After G4, narrow GM-18 to marked worker entries and Atlas-mediated file
+push/job dispatch after a qualifying G1 gate release through the specified
+predecessors, with the admission and recovery boundaries above. Move the
+scoped claim from `not-guaranteed` to `enforced-atlas`. GM-06 and GM-07
+retain their levels with setter and refusal evidence. GM-28 retains its
+explicit authorization boundary for ordinary interrupted retry established by
+B1, with the G4 limit on replaying an already-dispatched visit to a marked
+target. GM-16 stays `not-guaranteed`, and GM-26 stays
+`enforced-worker` within its existing filter limits. Update OpenAPI, both API
+references, both concepts and the threat model. Keep matrix citations in identical
+order in both status docs as required by `scripts/check_docs.py`.
 
 ## Revisit trigger
 
-Reopen when a protected operation needs approval for each dispatch or retry,
-independent review, or preservation of protection across registry entry
-replacement. Revisit enablement if an operator needs a coordinated drain.
+Reopen if protected work needs in-place retry with fresh approval, review of
+the exact dispatch inputs, trigger-author separation, a coordinated worker
+drain or flag persistence across registry entry replacement.
 
-## Open questions for the owner
+## Owner decisions (2026-12-01)
 
-1. **Routing refusal or skip.** By default, refuse the existing winning route
-   when it is marked and the caller lacks authorization. This preserves
-   destination intent and surfaces misconfiguration. Skip marked workers
-   only in ranked routing to preserve availability, at the cost of
-   silently selecting a different destination unless the API explains the
-   fallback. Explicit destinations and session bindings would still be refused.
-2. **Structural or fresh approval.** Choose the scope of the guarantee.
+| Former question | Chosen option | Consequence |
+| --- | --- | --- |
+| 1. Routing refusal or skip | Refuse the winning marked route without authority. | A typed denial and audit preserve the intended destination. |
+| 2. Structural or fresh approval | Validate immediate gate predecessors or one gate-only `all` join and recheck the run snapshot at admission. | Ordinary schedules require a new qualifying release to dispatch the same protected node again. |
+| 3. Enablement during existing work | Apply the flag to new admissions and allow unchanged metadata edits and draft/disabled demotions. | Admitted work finishes and stale workflows can be taken out of service. |
+| 4. Smoke-test exception | Use a guarded workflow or an audited flag clear. | Ad-hoc tests follow the same admission rule as other jobs. |
+| 5. Independent requester review | Require G1 `approvers` and `exclude_requester: true`. | The identified requester cannot approve or override, and trigger creators are visible without exclusion. |
+| 6. Marked workflow builder | Return the typed policy 403 and audit the refusal. | AI routes surface the selected builder's flag, including a refusal after queuing. |
+| 7. Public flag shape | Always emit a JSON boolean. | Every worker response includes the flag, even for false. |
+| 8. Registry deletion and ID reuse | Audit the prior flag on every successful delete. | Ordinary deletion stays available and an ID reset is visible in audit. |
+| 9. Preview denial audit volume | Always refuse with 403 and audit at most once per worker per 60 seconds in a bounded table. | Polling does not produce an audit row for every refusal. |
+| 10. Restarted visits | Allow the queued visit under its existing approval if it has no attempt or job. Refuse replay of an already-dispatched visit to a marked worker. | The persisted visit evidence applies to every recovery path, including across a second restart. B1 closes the existing paused-resume gap first. |
+| 11. Other denial audit volume | Audit every gate-required refusal outside route preview. | Unbounded growth by an authenticated, identified caller is accepted so each denied attempt remains evidence. |
 
-   - **A. Structural guard (default).** Keep reachability and the cycle rule.
-     It accepts guarded fan-out, joins, manager selections, conditional paths
-     and loops that pass the conservative graph test. It accepts the
-     demonstrated repeat and allows recovery retry without a fresh decision.
-     This matches the graph guarantee in plan §6.2.
-   - **B. Additional graph validation.** Reject riskier shapes without
-     storing approval provenance. Apply the constraint to known pins at
-     validation and dynamically resolved marked targets at admission using
-     the run snapshot. Consider two candidate constraints.
+## Remaining questions
 
-     - Require every edge into the protected node to come from a human gate,
-       or require its sole incoming edge to come from one `all` join fed
-       exclusively by gates. This blocks the example and rejects safe
-       acyclic fan-out with worker branches, an `all` join fed by already
-       gated workers, and `any` or quorum joins even if every branch was
-       gated. It rejects manager-to-worker selection and conditions on
-       ordinary predecessors even when only one edge can fire. A loop
-       returning through a qualifying gate can pass if it keeps the
-       required last-hop shape. A safely gated loop with intervening workers
-       fails that shape.
-     - Reject two or more incoming edges to the protected node that
-       `_cycle_edges` marks cyclic. This blocks the example and permits
-       acyclic fan-out. A single edge from an `all`, `any` or quorum join,
-       or a manager, can still pass. The rule rejects safe cyclic convergence
-       even with mutually exclusive manager selections or conditions, or
-       an unconditional back edge that pauses before a second dispatch.
-       A bounded simple loop with a single cyclic incoming edge can pass.
-       A single incoming cycle edge can itself be taken repeatedly if its
-       source is requeued, including a join that can be reset. A late cycle
-       edge can also requeue a node completed after an earlier acyclic
-       arrival. This check closes the illustrated shape and still permits
-       reuse on retry.
-
-   - **C. Durable fresh approval.** Persist and consume per-dispatch approval
-     provenance bound to the run, destination and attempt. Define which
-     release authorizes each branch or join dispatch and whether recovery
-     requires a new decision. This can enforce fresh review and close
-     repeat/retry reuse, with new persisted state, recovery semantics and
-     tests beyond the current stage.
-3. **Enablement during existing work.** By default, apply the live flag to new
-   admissions and leave definitions and already admitted work in place.
-   Exempt unchanged graph/policy PUTs that keep the current status or move
-   to `draft` or `disabled`, so operators can rename or take an affected
-   workflow out of service. Compare the stored and candidate effective values
-   by canonical JSON in the update transaction, with omitted top-level
-   values inherited and a null whole policy treated as `{}`. A missing nested
-   key differs from an explicit default. Retain G4 validation for graph/policy changes,
-   validation requests, imports and activation. Strict revalidation on
-   every PUT would surface stale guards immediately and block even demotions
-   or renames. Rejecting flag enablement while incompatible active
-   definitions or live jobs exist forces an explicit rollout and delays
-   protection. A managed drain or cancel would need separate remote-side-effect
-   semantics.
-4. **Smoke-test exception.** By default, require a guarded workflow or an
-   audited flag clear. An admin-only ad-hoc exception would add a separate
-   audited path and weaken the proposed GM-18 claim.
-5. **Independent requester review.** By default, any structurally guarding
-   human gate counts. G1 restrictions apply where configured, and legacy
-   workloads can ship with a recorded decision from their requester.
-   Require a qualifying gate to carry `approvers` to constrain who may
-   decide, while still allowing an eligible requester to decide. Or count
-   only gates with G1 selectors and `exclude_requester: true`, with the
-   excluded requester barred from override under ADR 0003. The latter
-   requires every guarded path and cycle to cross a qualifying gate and
-   rejects definitions or dispatches relying on legacy gates. It depends on
-   G1 provenance and excludes identified requesters only. A system-triggered
-   run can still have a decision from its workflow author.
-6. **Marked workflow builder.** By default, return the typed 403 and audit
-   any attempted use of the marked selection as source `builder`, including
-   a refusal at outbound admission. This exposes the policy
-   refusal consistently across AI endpoints. If treated as absent,
-   draft, AI repair and trigger suggestions would return the existing 400,
-   while explain and worker suggestions could fall back locally, obscuring
-   the flag as the cause. Selecting another builder could preserve AI
-   availability and would change the intended prompt destination. A separate
-   error applies when graph validation finds an unguarded pin. By default,
-   allow one draft correction and let repair send the invalid graph to an
-   admitted builder, with a typed 400 if the final output still fails.
-   Returning 400 immediately for the input graph would save a builder call
-   and require manual repair of a stale definition.
-7. **Public flag shape.** By default, serialize `true` for marked workers
-   and omission for false through one public serializer, including setter
-   responses. This preserves all unmarked response bytes and makes the
-   field optional. Always emitting a boolean is also additive, as with
-   `sync_mode`, and gives clients a uniform shape at the cost of changing
-   existing unmarked rows.
-8. **Registry deletion and ID reuse.** By default, include the prior boolean
-   in every successful deletion's atomic audit, including false. This keeps
-   ordinary deletion available and makes a reset visible. Require admins to
-   clear the flag before delete
-   to make removal an explicit, separately audited action, with another
-   step for operators. Persist a tombstone or disallow ID reuse to carry
-   protection across re-registration, with new registry lifecycle rules
-   for departing workers.
-9. **Preview denial audit volume.** By default, keep the 403 for every
-   refusal and record at most one chained row per target worker per 60 seconds
-   in each Atlas process, across callers. Cap the locked cache at 1,024 live
-   entries and suppress new rows when the cache is full. Restart resets
-   the window. This retains a first refusal when capacity is available.
-   Per-request auditing gives complete attribution at the cost of letting a
-   `jobs.run` holder grow the log by polling. Omitting preview audits
-   entirely would lose the first-refusal signal too.
+None.

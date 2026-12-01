@@ -5,6 +5,12 @@
 - **Deciders:** Atlas owner and the organisation's identity and security owners.
   G3 waits for acceptance and the IdP facts below.
 
+## Owner note (2026-12-01)
+
+Atlas will keep its local users, sessions and API tokens. The owner has deferred
+connecting to an organisational identity provider, and G3 remains parked.
+G1 and G4 have no dependency on ADR 0005.
+
 ## Context and forces
 
 [GM-21](../specs/guarantee-matrix.md) records that Atlas accepts local passwords

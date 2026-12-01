@@ -1,16 +1,18 @@
-# Governance Proof — Spin Prompts (S0 → E1 → S1 → G2 → ADR → G1 → G4 → E2 → U0 → U1 → U2 → U3 → W)
+# Governance Proof — Spin Prompts (S0 → E1 → S1 → G2 → ADR → B1 → G1 → G4 → E2 → U0 → U1 → U2 → U3 → W)
 
 Ready-to-run prompts that drive a coding agent (Claude Code) through
-[../plans/governance-proof-plan.md](../plans/governance-proof-plan.md). The plan file is
-the source of truth; these prompts only scope, sequence, and set the stop conditions.
+[../plans/governance-proof-plan.md](../plans/governance-proof-plan.md). The plan file sets the
+sequence and DoD (B1 before G1); these prompts only scope, sequence and set the stop
+conditions. Accepted ADRs bind G1 and G4.
 
 > Run **Shared Preamble + one stage block** per session — or paste one of the
 > [kickoff prompts](#kickoff-prompts-paste-ready) below, which make the agent load both
 > from this file by itself.
-> - `S0`, `E1`, `S1`, `G2`, `ADR`, `G1`, `G4`, `E2`, `U3`, `W` run in **atlas-control-plane**;
+> - `S0`, `E1`, `S1`, `G2`, `ADR`, `B1`, `G1`, `G4`, `E2`, `U3`, `W` run in **atlas-control-plane**;
 >   `U0`, `U1`, `U2` run in **flow-designer**.
 > - `G1`, `G4` (and the parked `G3`) are **ADR-gated**: they must not start until the
 >   owner has set the ADR to `Status: Accepted`.
+> - `B1` has no ADR gate. Land it before G1 on its own branch.
 > - The live half of `E2` spends real model money and needs the operator's machine.
 > - `G3` and `U5` are parked at the bottom; do not run them without the stated go-ahead.
 
@@ -40,7 +42,7 @@ names — never `git add -A`. Commit on the branch it names. Do not push.
 Report back in Thai: what changed, the check_docs result, and the commit.
 ```
 
-### K2 — any Atlas stage (replace `<STAGE>` with E1, S1, G2, ADR, G1, G4, E2, U3 or W)
+### K2 — any Atlas stage (replace `<STAGE>` with E1, S1, G2, ADR, B1, G1, G4, E2, U3 or W)
 
 ```text
 Repo: /Users/seal/Documents/GitHub/atlas-control-plane
@@ -85,8 +87,8 @@ stop and ask me. Report back in Thai.
 ```
 
 Notes for the operator:
-- Before `G1` or `G4`, set the matching ADR to `Status: Accepted` (or tell the agent it is
-  accepted and give your answers to its open questions) — otherwise the agent stops.
+- Before `G1` or `G4`, set the matching ADR to `Status: Accepted` and ensure
+  the stage's prerequisites have landed.
 - To let the agent publish its work, replace the "Do not push…" line with
   `After the commit, push the branch and open a PR against main.`
 
@@ -109,8 +111,8 @@ gate passing, on a NEW branch named for the stage (e.g. feat/g2-audit-chain).
 
 Read FIRST, before editing, in this order:
 - atlas-control-plane/AGENTS.md                              (invariants + workflow)
-- atlas-control-plane/docs/plans/governance-proof-plan.md    (THE plan: your stage's row
-  in §5 is the DoD, §6 holds the design defaults, §7 is the execution contract)
+- atlas-control-plane/docs/plans/governance-proof-plan.md    (§5 is the DoD, §6 holds
+  design notes, §7 is the execution contract. The accepted ADRs define the design.)
 - The ADR for your stage, if it has one (docs/adr/0003…0005). If its status is not
   "Accepted", STOP.
 - The files named in your stage block. Line anchors are for Atlas tree 375ac85 and
@@ -174,11 +176,13 @@ Per-stage loop (run in exactly this order; never skip a step):
 Hard stops (pause and ask the owner — do not improvise):
 - an existing /api/* path or response shape would have to change;
 - a runtime dependency looks unavoidable;
-- an ADR-gated stage whose ADR is not "Accepted", or a design default in plan §6 that
-  conflicts with what you find in the code;
-- a real enforcement bug found while proving a guarantee (report it; fixing it is a
-  separate, owner-approved change);
-- anything listed as "NOT in scope" in plan §3 or "Not in G1 / not in G2" in §6;
+- an ADR-gated stage whose ADR is not "Accepted", or a binding design requirement
+  that conflicts with what you find in the code;
+- a newly found enforcement bug outside the authorized stage scope (report it for
+  separate owner approval. B1 already covers the paused-run replay and
+  completion-delivery reconciliation gaps);
+- work excluded by plan §3 or by the "Threat-model delta and scope" sections of
+  docs/adr/0003-human-gate-approvers.md and docs/adr/0004-gate-required-workers.md;
 - the gate cannot run, or a live step needs the operator's machine or credentials.
 Never weaken a check, relax an existing assertion, or suppress an error to get to green.
 ```
@@ -343,90 +347,110 @@ Write, with Status: Proposed —
   docs/adr/0004-gate-required-workers.md     from plan §6.2
   docs/adr/0005-sso-oidc.md                  from plan §6.4
 Follow the shape of docs/adr/0002-workflow-interface-contract.md. Each ADR states the
-decision, the forces, the alternatives rejected, the exact API and schema surface, the
-migration, the threat-model delta, and a numbered list of OPEN QUESTIONS for the owner
-(for 0003 at least: admin override — allow / forbid / require a reason; for 0005: the
-IdP facts listed in plan §6.4). Trace each default against the code first; where the
-code contradicts a default, say so in the ADR instead of silently changing the design.
+decision, forces, alternatives, API and schema surface, migration and threat-model
+delta. Record the owner's decisions in plan §8 and list any outstanding questions.
+Verify each current-behavior claim against the code.
 Index the three ADRs in docs/README.md, run check_docs, commit:
   docs(adr): propose gate approvers, gate-required workers and SSO
-Then STOP and print the open questions. Write no code for G1, G4 or G3.
+Then STOP this docs session. Engineering sessions for G1, G4 and G3 need
+acceptance of their ADRs. The separately approved B1 can proceed.
 ```
 
 ---
 
-## Stage G1 — Gate approvers (Atlas) [needs ADR 0003 = Accepted]
+## Stage B1 — Engine bug fixes (recovery replay + completion-delivery reconciliation)
 
 ```text
-Apply the Shared Preamble. Execute G1 per the ACCEPTED docs/adr/0003 (plan §5 row G1).
+Apply the Shared Preamble and plan §5 B1. Use a separate branch, for example
+fix/b1-engine-recovery. Land B1 before G1. No ADR gate. Keep the API additive.
 
-Anchors:
-- atlas/workflows.py: validate_workflow_graph @208 (human_gate branch @242); the gate's
-  approval is created near @1223; approve_approval @831, choose_approval @864,
-  reject_approval @929, _pending_approval_context @949; _wait_for_human @1395.
-- atlas/db.py: ROLES @26; approvals schema @415; create_approval @1683; list_approvals
-  @1722; decide_approval @1745; choose_approval @1762; workflow_runs schema (no
-  created_by today).
-- atlas/app.py: ROLE_PERMISSIONS @142; approvals routes @1040–1059; identity is
-  self.auth_identity (set in _is_authorized @1550); the typed-error → status mapping at
-  @390 (WorkflowNotRunnable → 409) is the pattern for a new "not eligible" error;
-  _builder_context @2069. atlas/admin.py --role choices @29. atlas/packs.py import @123.
-- docs/specs/workflow-definition.schema.json $defs.humanGateNode (closed today).
+Grep these names if anchors move:
+- atlas/app.py: AtlasRuntime.__init__ runs job recovery before run recovery and
+  starts outbound reconciliation. AtlasHandler._handle_api passes retry_interrupted.
+- atlas/workflows.py: WorkflowRunner.pause_run, reconcile_runs, _mark_recovery_required,
+  resume_run, _execute_run and _reserve_and_submit_job. Inspect persisted
+  workflow_runs.current_nodes and workflow_nodes attempts/job links.
+- atlas/db.py: Database.runs_missing_webhook_delivery, _insert_delivery and
+  claim_delivery. atlas/outbound.py: OutboundService.reconcile,
+  deliver_run_completion, deliver_approval_overdue and _completion_delivery_id.
 
-Notes that are easy to get wrong:
-- The three decision functions take no identity today. Pass the caller's identity in
-  explicitly — do not read it back from the audit ContextVar.
-- A refusal is 403 with a stable error body, not the generic ValueError → 400.
-- The loopback dev bypass and the legacy token authenticate as admin with id None:
-  decide deliberately how they relate to the eligible set, document it, and test it.
-- Snapshot eligibility onto the approval when it is created; never recompute it from the
-  current definition or current user roles at decision time.
-- A gate with no `approvers` must behave byte-for-byte as it does today — every existing
-  assertion in scripts/check_workflow_api.py stays untouched and green.
-- AI drafts: add the approvers shape to _builder_context so the builder does not guess.
+On restart, reconciliation moves a run paused with an in-flight worker or manager
+node to the existing recovery_required state with the existing counters.recovery
+record, so a plain POST /api/workflow-runs/{run_id}/resume returns the existing 400
+"workflow run requires explicit retry_interrupted authorization" with the current
+error and response shapes.
 
-New check scripts/check_gate_approvers.py (append to gate) — the cases in the DoD row.
-Mutations: remove the eligibility test from ONE of approve / reject / choose at a time
-(three mutations, each must go red); recompute eligibility from the live definition →
-red; drop decided_by → red.
-NOT in G1: gate expiry, auto-decisions, notify routing by approver.
+For paused-run replay, extend scripts/check_workflows.py::check_recovery with a
+paused in-flight worker and manager, a reopened DB/fresh runtime, startup reconcile, refusal
+of plain resume with no new job, then explicit authorized retry with
+recovery events and audit. Preserve ordinary resume of a held/clean pause.
+Restore the unconditional paused-run skip as one mutation. Independently
+bypass explicit authorization on the paused restart path. Each must turn
+the check red.
+
+For completion-delivery reconciliation, extend the restart case in scripts/check_outbound.py::main.
+Leave a real approval_overdue delivery on a webhook run whose completion
+delivery was never inserted. Use the existing payload column to distinguish
+completion rows (SQL NULL) from event rows. Reconcile and verify exactly one completion
+row and a signed completion POST, with the reminder intact. Repeat startup
+reconciliation to prove no duplicate. Restore the join against any delivery
+row as a mutation and require red.
+
+Update docs/specs/openapi.yaml, docs/specs/api-reference-en.md,
+docs/specs/api-reference-th.md, docs/concepts-en.md and docs/concepts-th.md.
+Also update GM-28 evidence/Limits, status EN/TH in the same GM-id order, the
+restart-delivery section of docs/plans/input-adapter-return-path-plan.md,
+the threat model and CHANGELOG.md. Follow the standard mutation, full gate,
+lint and independent review loop.
 ```
 
 ---
 
-## Stage G4 — Gate-required workers (Atlas) [needs ADR 0004 = Accepted; run after G1]
+## Stage G1 — Gate approvers (Atlas) [needs ADR 0003 = Accepted; run after B1]
 
 ```text
-Apply the Shared Preamble. Execute G4 per the ACCEPTED docs/adr/0004 (plan §5 row G4).
+Apply the Shared Preamble. Require B1 to have landed and use the accepted
+docs/adr/0003-human-gate-approvers.md as the binding spec (plan §5 G1).
+Use its Findings from the code for anchors and its full check/mutation table.
 
-Anchors:
-- atlas/db.py: the sync_mode precedent — _migration_009_worker_sync_mode @620,
-  set_worker_sync_mode @2461; upsert_worker @2372; update_worker_status @2430.
-- atlas/app.py: the sync-mode setter route @630 (admin-only, audited) is the template.
-- atlas/jobs.py: JobManager.submit @367 — routing at @416, the PRIVATE explicit_id
-  keyword at @371 is the pattern for a keyword that can never come from a request body;
-  the handoff child submit @1503.
-- atlas/router.py: Router.resolve @21, _rank_candidates @103.
-- atlas/workflows.py: _prepare_worker_node_payload @1832 (pins the worker); the block at
-  @1258 that runs budget and deadline checks BEFORE _push_files_to_worker;
-  _reserve_and_submit_job @1639 → job_service.submit @1657; validate_workflow_references
-  @425 (callers: app.py:1702, app.py:1922, packs.py:123); graph["start"]; _cycle_edges.
+- Overrides require explicit boolean opt-in and a valid mandatory reason.
+  Compare to the persisted excluded requester ID and audit every eligibility
+  denial and invalid override reason.
+- Every Approval returns decided_by and decided_by_username. Triggers
+  expose both stored creator fields, copied to receipts on new trigger-started
+  runs only. Keep the requester private. Implement the typed validation reasons.
+- Resolve the unstaffed webhook destination from the live definition and
+  deployment default. Update notify/ recognition, delivery-ID dedup,
+  composition, level-1 reminder routing/fallback, notify/check_notify.py and
+  its docs. An un-updated receiver acknowledges and drops the event.
+- Extend the gate with scripts/check_gate_approvers.py. Implement the ADR's
+  checks and mutations, including preserving B1 completion recovery when a
+  run has an unstaffed delivery. Move all docs named in the ADR.
+```
 
-Implement the rule once, at the choke point: submit() refuses a gate-required worker
-unless the engine vouches via the private keyword. The engine vouches only after
-checking, on the run's graph SNAPSHOT, that with every human_gate node removed the node
-is unreachable from graph.start AND is not on a cycle. Recovery and retry re-dispatch
-must re-verify — never reuse a stored "was vouched" flag.
+---
 
-Every path must be covered: workflow worker and manager nodes; ad-hoc POST /api/jobs
-with an explicit worker_id; ad-hoc jobs routed by role or tags (the router must not
-quietly pick such a worker); job handoff into such a worker; interrupted-run retry.
-Refuse BEFORE any file push. Stable error code; the refusal is audited.
+## Stage G4 — Gate-required workers (Atlas) [needs ADR 0004 = Accepted; run after B1 and G1]
 
-New check scripts/check_gate_required.py (append to gate) — the cases in the DoD row;
-in every refusal case assert the mock worker received NO request.
-Mutations: accept the keyword from the request body → red; drop the cycle half of the
-guard → red; move the check after the push → red; let handoff bypass → red.
+```text
+Apply the Shared Preamble. Require B1 and G1 to have landed and use the
+accepted docs/adr/0004-gate-required-workers.md as the binding spec (plan §5 G4).
+Use its Findings from the code for anchors and its full check/mutation table.
+
+- Validate immediate guarding gates or a sole gate-only all join. Every
+  guarding gate needs G1 approvers and exclude_requester: true. This replaces
+  separate reachability and cycle tests. Apply snapshot and live-flag checks
+  before file push, at submit and at outbound admission.
+- Always emit a JSON boolean. Refuse the winning marked route. Audit every
+  non-preview denial and bound only route-preview audits.
+- Recover by persisted visit state. A queued visit with no attempt or job
+  may use its existing approval under B1's recovery rules. An already-dispatched
+  visit requires a fresh guarded run. Preserve evidence across every resume
+  path and a second crash. Use the ADR's replay error and audit detail.
+- Extend the gate with scripts/check_gate_required.py. Run all ADR cases and
+  mutations, including predecessor shape/qualification, paused + restart +
+  plain resume under B1, and attempts to erase replay evidence across restarts.
+  Move all docs named in the ADR.
 ```
 
 ---
@@ -502,8 +526,13 @@ First write docs/APPROVER_INBOX_PLAN.md in this repo's house style and add a sec
 docs/IMPLEMENTATION_PLAN.md and items to docs/CHECKLIST.md. Then build route /approvals
 to the DoD. Mobile first: design at 380 px and scale up. Reuse the existing server
 functions — do not add a generic Atlas proxy. Role data is for UX only; Atlas decides.
-If Atlas already has G1, request eligible=me and show decided_by; otherwise list all
-pending approvals and keep the code path ready behind the Atlas capability, not a guess.
+When Atlas has G1, follow ADR 0003 (docs/adr/0003-human-gate-approvers.md). Request
+eligible=me and show decided_by and decided_by_username on decisions. On run detail,
+show the trigger and its creator on trigger-started runs and use the approval_unstaffed
+event to show "No eligible approver" on pending unstaffed gates. Flow-designer is the
+only UI that can send an admin override. Require explicit override: true and a reason.
+Show distinct states for 403 approval_not_eligible and 400 invalid_override_reason.
+Before G1, list all pending approvals. Use the Atlas capability to select the G1 path.
 Stop at the phase gate for the owner's confirmation, as CLAUDE.md requires.
 Tests: unit + contract + one Playwright spec at a mobile viewport.
 ```
@@ -566,10 +595,11 @@ done / readiness-with-reason / parked, the commits, and the current decision reg
 
 ## Parked — do not run without the stated go-ahead
 
-### G3 — SSO/OIDC [needs ADR 0005 = Accepted AND the IdP facts in plan §6.4]
+### G3 — SSO/OIDC [owner parked; needs go-ahead, ADR 0005 = Accepted and IdP facts]
 
 ```text
-Apply the Shared Preamble. Implement exactly the design accepted in docs/adr/0005.
+The owner deferred IdP integration on 2026-12-01. Keep local Atlas users.
+On owner go-ahead, apply the Shared Preamble and the accepted docs/adr/0005.
 Atlas side first, with scripts/check_sso.py (hermetic mock IdP; production must refuse
 a non-HTTPS issuer). Atlas stays the only authorization authority and stays
 stdlib-only; flow-designer adds the sign-in entry point as transport only. Update the

@@ -2,11 +2,12 @@
 
 > TL;DR (ภาษาไทย): แผนนี้เกิดจากการทบทวนตำแหน่งของ Atlas เมื่อ พ.ย. 2569 หลังมีเครื่องมือ
 > "ทีม AI agent" แบบเปิดใช้ฟรีและแบบมีระบบกำกับออกมาหลายตัว ข้อสรุปคือ engine ของ Atlas
-> พร้อมแล้ว สิ่งที่ยังขาดคือ **(1) หลักฐานพิสูจน์ว่าการกำกับ "บังคับได้จริง" (2) ความลึกของการ
-> กำกับในจุดที่เป็นแกน (3) GUI ตัวเดียว และ (4) pilot จริง** — ไม่ใช่ feature ใหม่ของ engine
+> มีงานแก้ข้อบกพร่องเดิมสองจุดใน B1 ส่วนเป้าหมายคือ **(1) หลักฐานพิสูจน์ว่าการกำกับ
+> "บังคับได้จริง" (2) ความลึกของการกำกับในจุดที่เป็นแกน (3) GUI ตัวเดียว และ (4) pilot จริง**
 >
-> ลำดับงาน: **S0 → E1 → S1 → G2 → (ADR) → G1 → G4 → E2 → U0 → U1 → U2 → U3 → W**
-> โดย G3 (SSO) และ U5 (สั่งงานเฉพาะกิจ) รอการตัดสินใจจากคนก่อน ส่วนงานสาย L (pilot,
+> ลำดับงาน: **S0 → E1 → S1 → G2 → (ADR) → B1 → G1 → G4 → E2 → U0 → U1 → U2 → U3 → W**
+> G3 (SSO) พักไว้ตามการตัดสินใจของเจ้าของระบบและใช้บัญชี Atlas ต่อไป ส่วน U5
+> (สั่งงานเฉพาะกิจ) รอการตัดสินใจจากคน งานสาย L (pilot,
 > เรื่องที่ต้องยืนยันกับภายนอก, การออก release) เป็นงานของเจ้าของระบบ เดินคู่ขนานได้ทันที
 >
 > หลักการ: ทุกขั้นมี Definition of Done + check ที่รันได้หนึ่งตัว + mutation test เหมือนแผนก่อนหน้า
@@ -14,8 +15,8 @@
 > ทำทีละขั้นบน branch แยก commit เมื่อ gate เขียว ไม่ push และไม่เปิด PR จนกว่าจะสั่ง
 > ชุด prompt คู่กันอยู่ที่ [../prompts/governance-proof-spin-prompts.md](../prompts/governance-proof-spin-prompts.md)
 
-This plan does **not** add workflow-engine features. It makes Atlas's governance claims
-provable, closes the few governance gaps that sit at the core of the positioning,
+This plan fixes two existing engine defects in B1. It makes Atlas's governance claims
+provable, closes governance gaps,
 consolidates the GUI on flow-designer, and prepares a real pilot. It is written so an
 agent (Claude Code) can execute it stage by stage; every stage has an explicit
 **Definition of Done (DoD)** and **one runnable check**, matching the repo's
@@ -101,14 +102,15 @@ handoff with exact-set/size/SHA-256 acknowledgment · approval SLA reminders and
 
 ### Tier A — build to full DoD (self-contained, codeable now)
 `E1` guarantee matrix + permission-matrix check · `S1` status/positioning docs ·
-`G2` tamper-evident audit log · `G1` gate approvers (after ADR 0003 sign-off) ·
-`G4` gate-required workers (after ADR 0004 sign-off) · `E2` proof harness (hermetic part) ·
+`G2` tamper-evident audit log · `B1` engine bug fixes ·
+`G1` gate approvers (after B1 and ADR 0003 sign-off) ·
+`G4` gate-required workers (after B1, G1 and ADR 0004 sign-off) · `E2` proof harness (hermetic part) ·
 `U0` retirement/parity record · `U1` approver inbox · `U2` flow-designer adoption of G1/G4 ·
 `U3` one-command demo stack · `W` wrap.
 
 ### Tier B — build to the boundary + readiness (blocked by a human or an external party)
 `E2` live evidence run (needs the operator's machine, real thClaws workers and a model
-key) · `G3` SSO/OIDC (needs ADR 0005 sign-off and NT IdP facts) · `U5` minimal ad-hoc
+key) · `G3` SSO/OIDC (parked, local Atlas users for now) · `U5` minimal ad-hoc
 test job in flow-designer (needs an explicit product-scope decision; flow-designer
 `PRODUCT.md` lists ad-hoc job composition as deliberately out of scope).
 
@@ -132,23 +134,25 @@ S0   land this plan + prompts (docs index, commit)                    atlas
 E1   guarantee matrix + permission-matrix check                       atlas   ← closes gaps a, b
 S1   status + positioning docs, GUI decision record                   atlas   ← closes gap h (needs E1 ids)
 G2   tamper-evident audit log                                         atlas   ← closes gap c
-ADR  draft ADR 0003 / 0004 / 0005, then STOP for owner sign-off       atlas   (docs only)
-G1   gate approvers + approver role + decided_by                      atlas   ← gap d   (needs ADR 0003)
-G4   gate-required workers                                            atlas   ← gap e   (needs ADR 0004; after G1)
+ADR  draft ADR 0003 / 0004 / 0005                                     atlas   (docs only)
+B1   engine bug fixes (recovery replay + completion-delivery reconciliation) atlas (no ADR gate)
+G1   gate approvers + approver role + decision receipts               atlas   ← gap d   (after B1; needs accepted ADR 0003)
+G4   gate-required workers                                            atlas   ← gap e   (after B1 and G1; needs accepted ADR 0004)
 E2   proof harness + first evidence run                               atlas + operator machine
 U0   atlas-control-web retirement / parity record                     flow-designer (docs only)
 U1   approver inbox (mobile-first)                                    flow-designer   (uses G1 when present)
 U2   adopt G1 + G4 in the editor, Fleet and Users pages               flow-designer   (needs G1, G4)
 U3   one-command demo stack                                           atlas + flow-designer runbook
 W    wrap: ledger, changelog, v0.3.0 release notes draft, final report
-— waits for a decision —
-G3   SSO/OIDC                                                         atlas + flow-designer (needs ADR 0005 + IdP facts)
+— parked or waits for a decision —
+G3   SSO/OIDC                                                         atlas + flow-designer (owner parked; needs accepted ADR 0005 + IdP facts)
 U5   minimal ad-hoc test job                                          flow-designer (needs scope decision + G4)
 — owner-led, in parallel from day one —
 L1   pilot charter      L2   external confirmations      L3   release decisions
 ```
 
-E1, G2 and U0 have no prerequisites and may start in any order. G1 and G4 both edit
+E1, G2 and U0 have no prerequisites and may start in any order. Land B1 before
+G1 on its own branch. B1 can run while the ADRs await acceptance. G1 and G4 both edit
 `atlas/workflows.py` and each add a migration, so run them one after the other, not in
 parallel. E2 is re-runnable by design: run it once when its harness lands and again at the
 close-out of every later G stage.
@@ -164,23 +168,24 @@ Tick the box (☐ → ✅) only when the DoD holds **and** the full gate is gree
 | ✅ **S1** | `docs/status-en.md` + `docs/status-th.md` with identical heading structure: what Atlas is (a process control plane, not an agent workspace); shipped capabilities, each linked to a `GM-xx`; what is not guaranteed; components and repos; the GUI decision (flow-designer = product GUI, embedded console = minimal ops fallback, atlas-control-web retired 2026-11-30); a dated layer comparison with sources re-verified on the writing day. `PRODUCT.md`, the `README.md` status line and `docs/README.md` updated. Any doc that still describes shipped engine features as future work gets a "superseded by status" banner. Docs only. | extend `scripts/check_docs.py`: EN/TH heading parity for the status pair; every `GM-xx` cited exists in the matrix |
 | ✅ **G2** | Per [§6.3](#63-g2--tamper-evident-audit-log): new migration adds `prev_hash`/`row_hash` to `audit_log` and backfills existing rows in id order; **every** audit writer goes through one helper that chains inside the same transaction (including the in-transaction job-terminal insert at `atlas/db.py:2952`); `GET /api/audit/verify` (`audit.read`) reports `{ok, count, head_id, head_hash, first_bad_id}`; `python3 -m atlas.admin audit-verify`; a signed audit export + offline verify mirroring the usage export; audit rows gain the two hash fields (additive). **Also in G2 (owner decision 2026-11-30, §8):** run pause / plain resume / cancel — including the approval cancellation a cancel causes — and `POST /api/workflows/{id}/test-approval-webhook` write an audit row with the acting identity; GM-07 Claim + Limits updated. openapi + api-reference EN/TH, concepts EN/TH, threat model, backup-restore runbook updated. | `scripts/check_audit_chain.py`: fresh DB verifies; a legacy DB without hashes migrates and verifies; editing a row, deleting a middle row, and reordering are each detected at the right id; concurrent writers leave a valid chain; signed export verifies and a tampered one fails; run pause / resume / cancel and the webhook test each leave an audit row carrying the caller |
 | ✅ **ADR** | `docs/adr/0003-human-gate-approvers.md`, `0004-gate-required-workers.md`, `0005-sso-oidc.md` drafted from §6.1, §6.2, §6.4 — decision, forces, alternatives rejected, API surface, migration, threat-model delta, open questions. Indexed. **Then stop: no code for G1/G4/G3 until the owner marks the ADR `Accepted`.** | `scripts/check_docs.py` |
-| ☐ **G1** | Per accepted ADR 0003: role `approver` (`read` + `approvals.decide`); optional `human_gate.approvers`; eligibility snapshotted on the approval at creation and enforced on approve / reject / choose; `approvals.decided_by`; `workflow_runs.created_by` and `exclude_requester`; `GET /api/approvals?eligible=me`; a gate without `approvers` behaves exactly as today. Builder context (`_builder_context`, `atlas/app.py:2069`) documents the new shape so AI drafts do not guess. `workflow-definition.schema.json`, openapi, api-reference EN/TH, concepts EN/TH, visual-builder-spec EN/TH, threat model, matrix rows updated. | `scripts/check_gate_approvers.py`: eligible user decides; non-eligible `operator` gets 403 and the denial is audited; `approver` can decide but cannot run jobs or manage workflows; requester exclusion; admin override audited distinctly; legacy gate unchanged; eligibility survives a restart; `eligible=me` filter |
-| ☐ **G4** | Per accepted ADR 0004: operator-asserted worker flag `gate_required` (own column, admin-only setter, audited, survives upsert/poll/restart — the `sync_mode` precedent, `atlas/db.py:2461`); `JobManager.submit` refuses a gate-required worker unless the workflow engine vouches, through a private keyword that can never come from a request body, that the node is gate-guarded in the run's graph snapshot; ad-hoc `POST /api/jobs`, role-routed jobs and job handoffs can never reach such a worker; the refusal happens **before** any file push; saving or activating a definition that pins an unguarded node to such a worker is a validation error. Matrix, threat model, openapi + api-reference EN/TH, concepts EN/TH updated. | `scripts/check_gate_required.py`: every bypass path above is refused with the stable error and the mock worker receives nothing; a guarded node runs after approval; a loop that re-enters the node without passing a gate is refused; flag survives upsert + poll + restart |
+| ☐ **B1** | **Engine bug fixes (recovery replay + completion-delivery reconciliation).** Land before G1 on its own branch through the standard mutation, gate, lint and independent review loop. Additive only, with no ADR gate. On restart, reconciliation moves a run paused with an in-flight worker or manager node to the existing `recovery_required` state with the existing `counters.recovery` record, so a plain `POST /api/workflow-runs/{run_id}/resume` returns the existing 400 `workflow run requires explicit retry_interrupted authorization` using the current error and response shapes. Recover missing completion delivery regardless of unrelated delivery rows on the run. Update `docs/specs/openapi.yaml`, `docs/specs/api-reference-en.md`, `docs/specs/api-reference-th.md`, `docs/concepts-en.md`, `docs/concepts-th.md`, GM-28, status EN/TH, the delivery recovery docs, threat model and CHANGELOG. | Extend `scripts/check_workflows.py::check_recovery` for paused-run replay and `scripts/check_outbound.py::main` for completion-delivery reconciliation. Mutate the paused recovery bypass and the unrestricted delivery join separately. |
+| ☐ **G1** | After B1 and ADR 0003 = Accepted, implement the binding ADR. Includes explicit admin opt-in with mandatory reason, stored requester exclusion, every denial audited, both decision receipt fields on every approval, stored trigger creator and new-run receipts, typed validation reasons and the immediate unstaffed alert through `notify/`. Move the docs named in the ADR, including sidecar docs. | `scripts/check_gate_approvers.py` and `notify/check_notify.py`: cases and mutations in ADR 0003, including unstaffed delivery alongside completion recovery. |
+| ☐ **G4** | After B1, G1 and ADR 0004 = Accepted, implement the binding ADR. Validate the immediate gate predecessors or sole gate-only `all` join, with G1 approvers and requester exclusion. Recheck admission against the run snapshot and live flag. Emit the boolean on every Worker, apply restart recovery by persisted visit state and bound only preview denial audit. Move the docs named in the ADR. | `scripts/check_gate_required.py`: cases and mutations in ADR 0004, including never-dispatched versus already-dispatched visits, paused restart/plain resume, and a second crash. |
 | ☐ **E2** | `poc/governance_proof/` (README, `setup.py`, `run.py`): one scenario per `enforced-*` matrix row that can be shown end to end, in two modes — `--mock` (in-repo mock worker, hermetic) and `--live` (operator-supplied Atlas + two real thClaws workers built by agent-builder: one read-only, one publisher). `--live` writes `docs/evidence/<date>-atlas-<sha>-thclaws-<version>.md` plus JSON, redacted (ids, states, tool names and hashes only — never tokens, prompts or outputs). Mock output is labelled MOCK and never written under `docs/evidence/`. The live run itself is an operator step; the agent prepares the exact commands and never fabricates a result. | `scripts/check_governance_proof.py` (mock mode) + assertion that every `enforced-atlas` row is either covered by a scenario or marked `hermetic-only` in the matrix |
 | ☐ **U0** | flow-designer `docs/ATLAS_CONTROL_WEB_RETIREMENT.md`: capability-by-capability comparison of the retired console against flow-designer, with a disposition for every difference (see §9), plus the retirement facts. `PRODUCT.md` and `docs/README.md` point to it. Docs only. | — (docs only) |
-| ☐ **U1** | flow-designer route `/approvals`: pending approvals across runs, newest first, usable on a 380 px viewport; each item shows gate label and reason, run, age and reminder level, and links to what is under review; approve / reject / choose with confirmation; explicit loading, empty, error and forbidden states. Uses the existing `listApprovalsFn`/`decideApprovalFn`; when Atlas has G1 it lists `eligible=me` and shows `decided_by`. A user with only `read` + `approvals.decide` gets a usable navigation. | unit + contract tests; one Playwright spec at a mobile viewport |
+| ☐ **U1** | flow-designer route `/approvals`: pending approvals across runs, newest first, usable on a 380 px viewport; each item shows gate label and reason, run, age and reminder level, and links to what is under review; approve / reject / choose with confirmation; explicit loading, empty, error and forbidden states. Reuse `listApprovalsFn`/`decideApprovalFn`. With G1, list `eligible=me` and show `decided_by` and `decided_by_username` on decisions. On run detail, show the trigger and its creator on trigger-started runs and show “No eligible approver” for pending unstaffed gates using the `approval_unstaffed` event. Flow-designer is the only UI that can send an admin override with explicit `override: true` and a mandatory `reason`. Show distinct states for `403 approval_not_eligible` and `400 invalid_override_reason`. See [ADR 0003](../adr/0003-human-gate-approvers.md). A user with only `read` + `approvals.decide` gets a usable navigation. | unit + contract tests; one Playwright spec at a mobile viewport |
 | ☐ **U2** | flow-designer adopts G1 + G4: gate inspector edits `approvers` (replacing the current "no approver" notice); Users page offers the `approver` role; Fleet shows and (admin only) sets `gate_required`; Atlas validation errors for unguarded nodes surface in the editor. `docs/BACKEND_INTEGRATION.md` and `docs/ATLAS_LIMITATIONS.md` updated (approver part of the P2 item resolved; the deadline part stays open). Contract tests requalified against the new Atlas SHA. | unit + contract + e2e for each surface |
 | ☐ **U3** | `scripts/demo_stack.py` in Atlas: one command starts Atlas on a temporary DB with a scripted mock worker, imports the bundled packs, and leaves one run parked at a human gate — real Atlas, no fabricated client-side data. flow-designer `docs/runbooks/demo-stack.md` shows how to point the GUI at it. | `scripts/check_demo_stack.py`: boots, seeds, `/healthz` ok, one run in `waiting_for_human`, clean shutdown |
 | ☐ **W** | `PROGRESS.md` ledger and `CHANGELOG.md` Unreleased reflect every stage; `docs/RELEASE_NOTES_v0.3.0.md` + `-th.md` drafted (tagging and release are L3); full gate + lint green from a clean tree; final report of done vs readiness-with-reason and the open decision register. | `scripts/gate.sh` + `scripts/lint.sh` |
-| ☐ **G3** *(waits)* | After ADR 0005 is accepted and the IdP facts exist: the Atlas side of the chosen design with a hermetic mock-IdP check, then the flow-designer sign-in entry point. Until then only the ADR exists. | `scripts/check_sso.py` |
+| ☐ **G3** *(parked)* | Keep local Atlas users. Resume only with owner go-ahead, accepted ADR 0005 and confirmed IdP facts. Implement the Atlas side with a hermetic mock-IdP check before the flow-designer sign-in entry point. | `scripts/check_sso.py` |
 | ☐ **U5** *(waits)* | After an explicit scope decision and G4: a minimal "send a test job" action for `jobs.run` holders with a routing preview and the existing live job view; flow-designer `PRODUCT.md` scope line updated in the same change. | unit + contract + e2e |
 
 > Every row also carries its docs deliverable (see §7). "Done" is never code-only.
 
-## 6. Design defaults (the starting point for each ADR)
+## 6. Design notes and ADRs
 
-These are recommendations, not decisions. For G1, G4 and G3 the owner accepts, changes or
-rejects them in the ADR **before** code is written.
+The G1 and G4 summaries reflect the decisions in §8. Their ADRs become
+binding when accepted. G3 stays parked under ADR 0005.
 
 ### 6.0 E1 — seed rows for the guarantee matrix
 
@@ -212,53 +217,36 @@ Resolve each against code; do not copy the level from this table without checkin
 
 ### 6.1 G1 — gate approvers (ADR 0003)
 
-- **New role `approver`** = `read` + `approvals.decide`. Today a business approver must be
-  an `operator`, who can also run jobs and manage workflows. Touches `ROLES`
-  (`atlas/db.py:26`), `ROLE_PERMISSIONS` (`atlas/app.py:142`), the admin CLI and docs.
-- **`human_gate.approvers`** (optional): `{"users": [username…], "roles": [role…],
-  "exclude_requester": bool}`; closed key set; at least one of `users`/`roles` non-empty.
-  Named users must exist and be active when the definition is activated. Packs should use
-  roles; a pack naming users unknown to the importing instance is rejected, not silently
-  stripped.
-- **Snapshot, then enforce.** The eligible set is stored on the approval row when it is
-  created, so later edits to the definition or to user roles never change who may decide a
-  pending approval. The three decision routes check the caller against the snapshot.
-- **`decided_by`** recorded on the approval and returned by the API.
-- **`exclude_requester`** needs `workflow_runs.created_by` (new column). A run started by
-  a trigger or webhook is attributed to a system identity, never to a person.
-- **Admin override.** An `admin` outside the eligible set may still decide (break-glass),
-  recorded as a distinct audit action with an optional `reason`. *Open question for the
-  owner: allow, forbid, or require the reason.*
-- **Unchanged:** gates without `approvers`; `policy:requires_human_after_iterations`
-  approvals (no node, legacy eligibility).
-- **Not in G1:** gate expiry or automatic decisions on timeout — the reminder thresholds
-  already shipped stay the only time-based behavior — and routing reminders to the named
-  approvers through `notify/`.
+B1 must land first. [ADR 0003](../adr/0003-human-gate-approvers.md) is the
+binding spec once its status is Accepted.
+
+- An out-of-set admin needs explicit boolean opt-in and a valid mandatory
+  reason. Persist the excluded requester with eligibility for each visit.
+  Every eligibility refusal or invalid override reason is audited.
+- Every Approval carries `decided_by` and `decided_by_username`. Trigger
+  creator ID and username are captured at creation and exposed on triggers
+  and new trigger-started runs. Historical runs receive no backfill.
+- Apply the ADR's typed selector reasons to saves, activation, validation,
+  packs and AI draft/repair. Add the immediate unstaffed alert, its
+  `notify/` handling and docs, and prove it cannot mask completion recovery.
+  Named-approver routing remains outside G1.
 
 ### 6.2 G4 — gate-required workers (ADR 0004)
 
-Approval at the **privilege boundary** instead of per tool call: a capability that
-changes or sends data lives in a dedicated least-privilege worker, and that worker can
-only be reached after a human gate.
+B1 and G1 must land first. [ADR 0004](../adr/0004-gate-required-workers.md) is
+the binding spec once its status is Accepted.
 
-- **Marker:** `workers.gate_required` — an operator assertion with its own column and an
-  admin-only setter, not a tag (tags are routing intent and are replaced on upsert).
-- **"Gate-guarded" node:** in the run's graph snapshot, with every `human_gate` node
-  removed, the node is unreachable from `graph.start` **and** is not on a cycle. The
-  second half matters: a loop that returns to the node must pass a gate again.
-- **One choke point.** Enforce in `JobManager.submit` (`atlas/jobs.py:367`): a
-  gate-required worker is refused unless the caller passes a private keyword set only by
-  the workflow engine after it has verified the guard. The request body can never set it.
-  This closes the workflow, ad-hoc, role-routing and handoff paths with one rule.
-- **Fail early.** The engine checks before any file push (`atlas/workflows.py`, the block
-  that runs budget and deadline checks ahead of `_push_files_to_worker`); definitions that
-  pin an unguarded node to such a worker fail validation
-  (`validate_workflow_references`, `atlas/workflows.py:425`).
-- **No ad-hoc exception.** Smoke-testing a privileged worker means running a workflow
-  with a gate, or clearing the flag — which is audited.
-- **Follow-up outside this repo:** agent-builder's export marks tier T2 as
-  `isolated_daemon_required`; emitting the matching `gate_required` registration step is
-  an agent-builder change.
+- Validate immediate predecessors in place of a separate reachability or
+  cycle analysis. Require direct guarding gates or a sole gate-only `all`
+  join, with valid G1 approvers and `exclude_requester: true` at each gate.
+  Recheck the snapshot and live flag at pre-push, submit and outbound admission.
+- Every public Worker carries a JSON boolean. Refuse the winning marked
+  route without authority. Audit every refusal except for the bounded
+  route-preview audit.
+- After restart, a visit with no attempt or job may use its existing gate
+  release under B1's ordinary recovery rules. A visit that reached running
+  or has a job requires a fresh guarded run. Verify both outcomes across
+  resume and reconcile paths and a second crash.
 
 ### 6.3 G2 — tamper-evident audit log
 
@@ -278,6 +266,9 @@ only be reached after a human gate.
 
 ### 6.4 G3 — SSO (ADR 0005, design only for now)
 
+The owner deferred IdP integration on 2026-12-01. Keep local Atlas users,
+sessions and API tokens. G3 stays parked.
+
 flow-designer must not become a second auth system (its `CLAUDE.md`, ADR 0001), and Atlas
 core must stay stdlib-only, which rules out local JWT signature verification. Options the
 ADR must compare:
@@ -292,9 +283,9 @@ ADR must compare:
   authenticating proxy.
 - **C (rejected by the rules above):** an OIDC library in flow-designer.
 
-Needed from NT before any code: issuer and client registration, the claim that carries
-the username, the provisioning policy (pre-provisioned vs first-login), logout semantics,
-and whether a local break-glass admin remains.
+If G3 is reopened, the organisation needs to supply the issuer and client registration,
+the claim that carries the username, the provisioning policy (pre-provisioned vs first-login),
+logout semantics, and whether a local break-glass admin remains.
 
 ## 7. Execution contract
 
@@ -305,8 +296,8 @@ and whether a local break-glass admin remains.
    mutation-test every new check (break the code, the gate must go red, restore) →
    `./scripts/gate.sh` → `./scripts/lint.sh` → independent review by a fresh reviewer
    context → fix → re-run → tick the box here + one row in `PROGRESS.md` → commit.
-3. **ADR gates are hard stops.** G1, G4 and G3 change who is allowed to do what. Draft the
-   ADR, stop, and wait for `Status: Accepted`.
+3. **ADR gates are hard stops for G1, G4 and G3.** Wait for the relevant
+   `Status: Accepted` before its code begins. B1 has no ADR gate.
 4. **House rules are unchanged** (`AGENTS.md`): stdlib-only core; no framework or build
    step in the embedded dashboard; `/api/*` changes additive; silo invariant; never log,
    store or return tokens or model keys; gate-marker substrings preserved; a new trust
@@ -316,9 +307,10 @@ and whether a local break-glass admin remains.
    typed, fixed Atlas operations; every phase stops at its gate for the owner's
    confirmation. Each U stage first writes its own short plan under `flow-designer/docs/`
    in that repo's house style.
-6. **Scope discipline.** Do exactly the stage's DoD. Anything in "NOT in scope" (§3) or
-   "Not in G1" / "not in G2" (§6) needs a human go-ahead. If a DoD cannot be met as
-   written, stop and report.
+6. **Scope discipline.** Do exactly the stage's DoD. Work excluded by §3 or by
+   the “Threat-model delta and scope” sections of [ADR 0003](../adr/0003-human-gate-approvers.md#threat-model-delta-and-scope)
+   and [ADR 0004](../adr/0004-gate-required-workers.md#threat-model-delta-and-scope) needs a
+   human go-ahead. If a DoD cannot be met as written, stop and report.
 7. **Docs move with code**, in the same commit: every `/api/*` change updates
    `openapi.yaml` + `api-reference-en.md` + `api-reference-th.md`; EN + TH parity for the
    bilingual families; the guarantee matrix row for the behavior; `docs/README.md` for any
@@ -332,15 +324,12 @@ and whether a local break-glass admin remains.
 
 ## 8. Decision register
 
-Defaults let work proceed; each is flagged until the named party confirms.
+Owner decisions below record scope. ADR acceptance remains a separate gate.
 
-| Open question | Affects | Default taken | Decide / confirm with |
+| Question or decision | Affects | Outcome or current default | Decide / confirm with |
 |---|---|---|---|
-| Approver role, per-gate approvers, admin override, requester exclusion | G1, U1, U2 | §6.1 | owner (ADR 0003) |
 | Gate expiry or automatic decision on timeout | GM-19 | not built; reminders only | owner |
-| Gate-required workers, no ad-hoc exception | G4, U2, U5 | §6.2 | owner (ADR 0004) |
 | Off-box anchoring of the audit head (cadence, who records it) | G2 follow-up | head + signed export now; Fleet anchor later | owner / NT security |
-| SSO design and IdP facts | G3 | ADR only | owner + NT IdP / security (ADR 0005) |
 | Ad-hoc job composition in the GUI | U5 | not built | owner (flow-designer `PRODUCT.md`) |
 | Tool list / permissions in the worker capability snapshot; remote per-tool approval | GM-15, GM-16 | unavailable; G4 is the mitigation | thClaws upstream (#179 and a new request) |
 | CDR schema · provisioning target · BYOK save-key endpoint · HA | carried over from `ga-completion-plan.md` §7 | unchanged | NT billing / NT infra / thClaws |
@@ -348,6 +337,10 @@ Defaults let work proceed; each is flagged until the named party confirms.
 | Atlas v0.3.0 tag; flow-designer release gate and deployment inputs; agent-builder PR #12 | L3 | notes drafted in W; nothing tagged or released by the agent | owner |
 | Unaudited run control (pause / resume / cancel, incl. the approval cancellation a cancel causes) and test-approval-webhook, found in E1 (GM-07 Limits) | G2 | fix together with G2 | decided by owner 2026-11-30 |
 | E1 downgrades of GM-09, GM-13, GM-14, GM-15 with narrower rows GM-22..GM-26 | S1, E2 (E2 labels GM-26, not GM-15, as enforced-worker) | accepted | decided by owner 2026-11-30 |
+| ADR 0003 — gate approvers | G1, U1, U2 | Explicit reasoned override with requester exclusion, creation-time trigger creator and new-run-only receipts, decision receipts and unstaffed alert through `notify/`. Audit every denied attempt. See §6.1 and ADR 0003. | decided by owner 2026-12-01 |
+| ADR 0004 — gate-required workers | G4, U2, U5 | Validate qualifying immediate predecessors, always serialize the boolean, and distinguish queued from already-dispatched visits after restart. Bound only preview denial audits. See §6.2 and ADR 0004. | decided by owner 2026-12-01 |
+| ADR 0005 — IdP integration | G3 | Defer IdP integration and retain local Atlas users, sessions and API tokens. G3 stays parked. | decided by owner 2026-12-01 |
+| Paused-run replay gap and completion-delivery reconciliation gap | B1, G1, G4 | Fix both in independent stage B1 on its own branch before G1, with hermetic checks, mutation tests and independent review. | decided by owner 2026-12-01 |
 
 ## 9. atlas-control-web retirement record
 
