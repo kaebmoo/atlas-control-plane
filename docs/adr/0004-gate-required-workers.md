@@ -1,6 +1,6 @@
 # ADR 0004 — Require a human gate before privileged worker dispatch
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-01)
 - **Date:** 2026-11-30
 - **Deciders:** Atlas owner, before G4 begins. G4 requires B1 and G1.
 
@@ -64,7 +64,11 @@ Dispatch does not resolve the names again after the decision.
 
 Count all authored edges, regardless of condition or current routability.
 Parallel edges from gates are allowed and contribute one arrival per source
-to an `all` join. A mix of direct gate and join inputs, several join inputs
+to an `all` join. Parallel gate edges directly into `W` are also allowed,
+because the ready queue holds at most one entry per target. The single-edge
+requirement for the join case is deliberately stricter. Parallel `J→W` edges
+would be harmless for the same reason, but the rule keeps one exact shape
+for the join case. A mix of direct gate and join inputs, several join inputs
 to `W`, additional intermediates, or an `any`/`quorum` join in this last
 hop fails. The rule implies both former G4 reachability and cycle properties:
 after deleting the qualifying gates, `W` has no remaining predecessor, or
@@ -94,18 +98,24 @@ attested by its approval.
 
 ### Recover by persisted visit state
 
-After an Atlas restart, apply the same rule to each worker or manager visit
-at a gate-required target, regardless of how it reaches admission
-(`retry_interrupted`, plain resume of a paused run, or startup reconciliation).
+Apply the same rule at every admission of a worker or manager visit at a
+gate-required target, with or without an Atlas restart, however the visit
+reaches admission (the ordinary run loop, `retry_interrupted`, plain resume
+of a paused run, or startup reconciliation). No restart is needed for a
+replay. Under stop-on-first-failure, a visit that failed or timed out while
+its run was paused stays in the saved queue (GM-28). Without this rule, a
+plain resume would dispatch it again under the same release, while the
+first job may still be running on the daemon after a timeout.
 
 - A queued visit with no runtime attempt or job for that visit may use its
   existing gate release. Keep any ordinary B1 recovery authorization required
   by the engine.
 - Refuse to replay the visit if an attempt reached `running` or a job exists
-  for it, including a callback-pending job and a running attempt with no
-  recorded job ID. The attempt is sufficient evidence even if the previous
-  network outcome is unknown. A protected retry requires a fresh guarded
-  run. An audited flag clear permits ordinary recovery.
+  for it, including a callback-pending job, a running attempt with no
+  recorded job ID and an attempt that failed or timed out. The attempt is
+  sufficient evidence even if the previous network outcome is unknown. A
+  protected retry requires a fresh guarded run. An audited flag clear
+  permits ordinary recovery.
 
 Store the visit-to-attempt mapping in the existing `workflow_runs.counters`
 JSON under the private `_gate_required_visits` key. For each queued worker or
@@ -117,8 +127,8 @@ Public node responses keep their existing fields.
 Keep the prior attempt reference through reconciliation and requeue, even
 when recovery updates the attempt state from `running` to `interrupted`.
 Identifying a visit by node key alone would confuse a later
-qualifying loop visit with a replay. Persist the association atomically
-when recording the running attempt, before any file push or job creation.
+qualifying loop visit with a replay. Persist the association in the same
+transaction as the running attempt row, before any file push or job creation.
 Carry it across authorization, a flag change and a second crash until the
 visit is consumed and the queue advance is durable.
 A new qualifying gate release creates a new visit. Use prior attempt evidence
@@ -129,7 +139,8 @@ B1 closes the paused-run replay gap by requiring explicit authorization for
 interrupted work in a paused run after restart. G4 relies on that baseline
 and still must prove that neither plain resume nor explicit retry can replay
 an already-dispatched visit to a marked target, and that a never-dispatched
-visit can use its existing approval.
+visit can use its existing approval. G4 also refuses the paused-failure
+replay, which needs no restart and does not use B1's recovery state.
 
 ### Authorize the resolved destination at each admission
 
@@ -185,6 +196,33 @@ cannot manufacture a policy refusal. No retry, alternate builder or local
 fallback follows a refusal. The independent graph validation error can still
 use the existing single draft-correction attempt or go to an admitted builder
 for repair.
+
+### Use the firing account as the requester of an API trigger fire
+
+This amends [ADR 0003](0003-human-gate-approvers.md) (owner decision 12).
+A run started by `POST /api/workflow-triggers/{trigger_id}/fire` stamps its
+private requester with the firing identity, using the same rule as a direct
+API start: the authenticated account ID, or `system:local` or `system:legacy`
+for an ID-less caller. This covers every trigger type the route accepts
+(manual, webhook and schedule, including pack-imported triggers). Scheduler
+ticks and Atlas internal event fires keep `system:trigger`. The handler passes
+the identity through a private keyword argument of
+`WorkflowTriggerService.fire_trigger`, never from the request body. A fire
+that starts no run (disabled, duplicate dedupe key or failed start) stamps
+nothing. A held run keeps its requester on resume. The trigger creator receipt
+is unchanged, stays informational and is never used for exclusion. The
+requester stays private.
+
+The rule applies to every gate with `exclude_requester: true`, not only to
+guarding gates. A firer who is also an approver therefore cannot decide or
+override that run's restricted gates. Update G1's trigger case in
+`scripts/check_gate_approvers.py`: API fires now exclude the firing account,
+while scheduler and internal fires still exclude nobody.
+
+A requester can still create a scheduled or internal-event trigger, or cause
+its event, for example by adding an artifact. The resulting run excludes
+nobody and shows the trigger creator on its receipt. GM-18 Limits and the
+threat model state this residual.
 
 ## Findings from the code
 
@@ -278,6 +316,24 @@ for repair.
   also insufficient. `atlas/workflows.py::workflow_graph_warnings` can report
   unrecognized fields without rejecting the definition. ADR 0003 adds a
   requester stamp to every new run and leaves historical values null.
+- `WorkflowRunner._execute_run` writes the queue and counters with
+  `Database.update_workflow_run` and then the running attempt with
+  `Database.create_workflow_node`, in separate transactions. G4 needs one DB
+  method that writes the attempt row and its `_gate_required_visits`
+  association together. Under stop-on-first-failure,
+  `Database.checkpoint_workflow_node` leaves the queue unchanged when a visit
+  fails while its run is paused, and a plain `WorkflowRunner.resume_run`
+  executes it again without a restart (GM-28,
+  `scripts/check_workflows.py::check_paused_failed_job_retry`).
+- `AtlasHandler._handle_api` calls `WorkflowTriggerService.fire_trigger`
+  without the caller's identity, and `WorkflowRunner.start_workflow` stamps
+  every trigger start as `system:trigger`. `ROLE_PERMISSIONS` grants an
+  operator both `workflows.manage` and `workflows.run`, so before G4 an
+  operator who creates and fires a manual trigger is excluded from nothing.
+- `POST /api/artifacts` and run file uploads need `workflows.run` and accept
+  any non-terminal run. `_execute_run` loads artifacts when a runner thread
+  starts, and `_push_files_to_worker` reads the latest artifact values when
+  it pushes. A guarding release therefore does not freeze the inputs.
 - `atlas/workflows.py::validate_workflow_references` already checks worker pins
   and workspace ownership. It is reached by
   `atlas/app.py::_validate_workflow_payload` and
@@ -327,7 +383,8 @@ for repair.
   and `node_key` when known. Preview dedup and saturation affect audit only.
   Use the request or inherited actor. A background refusal uses the stable
   code `worker_gate_required` in the existing node, job or handoff error
-  field. For refusal of an already-dispatched visit after restart, use
+  field. For refusal of an already-dispatched visit, with or without a
+  restart, use
   `worker_gate_required_recovery_replay` in that field. Append the same
   `worker.gate_required_denied` action with `source: "workflow"`,
   `reason: "recovery_replay"`, the run ID and node key, and the prior runtime
@@ -407,12 +464,21 @@ A guarding gate requires G1 eligibility and requester exclusion. A recorded
 requesting account, including an admin, cannot decide or override. Every
 ordinary decision needs an eligible Atlas account and current permission.
 The only exception is ADR 0003's real, non-excluded admin override with
-explicit opt-in and a valid reason. Trigger-started runs have a system
-requester, so no person is excluded. They still require a G1 eligible approver
-for ordinary review or the same audited override. The creator is visible on
+explicit opt-in and a valid reason. An API trigger fire excludes the firing
+account. Scheduled and internal-event trigger runs have a system requester,
+so no person is excluded. That includes a run whose trigger or event the
+requester created. Those runs still require a G1 eligible approver for
+ordinary review or the same audited override. The creator is visible on
 the run for information only. The rule does not separate authorship, prove
 personal identity behind a relayed or ID-less start, or certify the data
 sent to the worker.
+
+The owner **accepted the risk** on 2026-12-01 (decision 13) that a release
+does not freeze the run's inputs. A caller with `workflows.run`, including
+the excluded requester, can add artifacts or files to a non-terminal run
+while it waits at a guarding gate or after the release. Dispatch renders and
+pushes the latest values, so the approver may not have seen exactly what
+the protected worker receives.
 
 G4 covers Atlas-mediated job dispatch and workflow file writes. Polling,
 sync probes, completion of admitted work, per-tool approval, daemon
@@ -451,10 +517,11 @@ dedup rule.
 | Refuse the winning marked explicit, workspace, ranked role/tag and session-bound route, with an eligible lower-ranked worker available. Check ad-hoc, preview, workflow runtime, early/late handoff and callback replay. | Skip the winner, bypass any route or handoff path, or accept the private context from JSON. |
 | Exercise every graph row above and both repeat traces as baseline scheduler controls. For `G→A→W`, `G→B→C→W` and `W→G`, also test removing `W→G`, merging A and C at an `all` join before W, and making `W→G` unconditional with a policy bound. Cover graph start with incoming edges, guarding join as start, empty inputs, both self-loops, mixed or multiple join predecessors, conditional bypass and a legal bounded gate loop. Check approve, choose, reject, fan-out and distinct join arrivals through cyclic reset. Assert one ready entry per target after a decision batch with parallel edges. | Accept empty or invalid predecessors, count a condition as deleting an edge, omit either start check, allow any/quorum or diluted join guards, or remove ready-queue or join-arrival deduplication. |
 | Check status-only activation, new draft/active saves, explicit validation, worker/workspace pins, pack preflight and AI draft/repair including local repair. Exercise a dynamic manager selection to a protected worker and a protected manager admitted after a qualifying gate. Use a snapshot different from the current graph, a missing snapshot and a pre-G1 run with inert selector fields. | Skip any validation entry point, flatten the typed error, drop admission for manager or workspace pins, trust a live graph, accept a pre-G1 guard, or authorize from a saved boolean. |
-| Verify qualifying gates require G1 approvers and exclusion, including named or role selectors. Reject legacy and iteration gates and gates with exclusion missing/false. Refuse the direct requester even via admin override. For trigger starts a system requester excludes no creator and the public run shows the creator. | Accept legacy or non-excluding gates, allow requester override, or treat a trigger creator as the requester. |
+| Verify qualifying gates require G1 approvers and exclusion, including named or role selectors. Reject legacy and iteration gates and gates with exclusion missing/false. Refuse the direct requester even via admin override. An API trigger fire, including a webhook, schedule or pack-imported trigger fired through the route, excludes the firing account, also via admin override. Scheduler and internal fires exclude nobody, no creator is excluded as creator, and the public run shows the creator. | Accept legacy or non-excluding gates, allow requester override, treat a trigger creator as the requester, stamp an API fire as `system:trigger`, or take the firer from the request body. |
 | Set the flag with jobs already admitted, queued, or waiting on a lease (stream/callback), and between file push and submit. Check live effects, old flags after restart, and reorder keys on metadata/demotion PUTs. Graph/policy changes and activation must fail on an unguarded pin. | Move authorization after push, remove live outbound recheck or change its order with the setter, revoke admitted work, block a valid metadata/demotion PUT, or exempt a changed graph, changed policy or activation. |
 | Restart with a queued protected worker or manager visit with no attempt or job. Drive it through reconciliation and authorized resume as applicable, and through plain resume of a paused never-dispatched visit. It uses the existing approval and dispatches once. Repeat a restart before its first attempt. Then verify a new qualifying release of a previously visited node can dispatch. | Deny solely because of recovery origin, borrow another visit's attempt evidence, or carry the denial into a new gate-released visit. |
 | Restart after a protected worker or manager attempt reached running. Cover a jobless attempt, a callback-pending job and a finished job with a stale ready entry for the same visit. With pause + restart, plain resume requires B1 authorization and makes zero requests. Explicit retry hits the G4 replay code and audit detail without a file or job request. Exercise a second crash after requeue, ordinary unmarked retry and a flag flip before outbound. At shared admission also assert replay refusal from persisted evidence without a retry-origin marker. | Restore the paused plain-resume bypass, enforce G4 only for `retry_interrupted`, erase prior attempt evidence on requeue or second startup, key only on job ID, exempt an admission boundary, or drop the replay code or audit reason. |
+| Without a restart, pause a run while a protected visit's job runs, then let that job fail while the run stays paused under stop-on-first-failure. Repeat with a job Atlas fails on its stream or callback deadline. Plain resume refuses the visit with the replay code and audit detail and makes zero file or job requests. An unmarked worker in the same case still retries as GM-28 states. | Enforce the replay rule only after a restart or only on recovery paths, clear the visit's attempt evidence when the paused failure is checkpointed, or refuse the unmarked retry. |
 | Smoke-test through the ordinary API, a guarded workflow and an audited flag clear. | Add an ad-hoc exception or clear the flag without audit. |
 | Exercise all builder endpoints that require invocation, submit and queued outbound refusals, no alternate or fallback after refusal, the normal local paths and the allowed repair/draft correction. Worker text cannot supply a policy refusal. | Allow a marked builder, flatten an outbound denial, retry or fall back after refusal, or treat worker error text as authoritative. |
 | Assert true and false on every Worker response, migration defaults, upsert/poll preservation, same-value setter, lookup-before-body and atomic flag audit. Delete both flag values, assert rollback on audit failure, preserve the job-history restriction, and reuse an ID with false. | Omit false, emit an integer, let input/poll edit it, change setter ordering, split flag/delete from audit, omit the old flag, or make the flag alone block delete. |
@@ -493,8 +560,10 @@ drain or flag persistence across registry entry replacement.
 | 7. Public flag shape | Always emit a JSON boolean. | Every worker response includes the flag, even for false. |
 | 8. Registry deletion and ID reuse | Audit the prior flag on every successful delete. | Ordinary deletion stays available and an ID reset is visible in audit. |
 | 9. Preview denial audit volume | Always refuse with 403 and audit at most once per worker per 60 seconds in a bounded table. | Polling does not produce an audit row for every refusal. |
-| 10. Restarted visits | Allow the queued visit under its existing approval if it has no attempt or job. Refuse replay of an already-dispatched visit to a marked worker. | The persisted visit evidence applies to every recovery path, including across a second restart. B1 closes the existing paused-resume gap first. |
+| 10. Restarted visits | Allow the queued visit under its existing approval if it has no attempt or job. Refuse replay of an already-dispatched visit to a marked worker at every admission, with or without a restart (wording amended 2026-12-01). | The persisted visit evidence applies to every recovery path, to a plain resume after a paused failure without restart, and across a second restart. B1 closes the existing paused-resume gap first. |
 | 11. Other denial audit volume | Audit every gate-required refusal outside route preview. | Unbounded growth by an authenticated, identified caller is accepted so each denied attempt remains evidence. |
+| 12. Requester of an API trigger fire (amends ADR 0003) | Use the firing account as the run's requester. Scheduler and internal event fires keep `system:trigger`. | A firer cannot decide or override their own run's restricted gates. A requester-created scheduled or internal-event trigger still excludes nobody, and GM-18 states this. |
+| 13. Run inputs after a guarding release | Accept the risk: an approval does not freeze the run's artifacts or files. | A `workflows.run` caller, including the excluded requester, can change inputs before dispatch. GM-18 and the threat model state this. Review of the exact dispatch inputs stays a revisit trigger. |
 
 ## Remaining questions
 
