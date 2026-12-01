@@ -1,6 +1,6 @@
 # ADR 0003 — Assign approvers to human gates
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-01)
 - **Date:** 2026-11-30
 - **Deciders:** Atlas owner, before G1 begins. G1 requires B1.
 
