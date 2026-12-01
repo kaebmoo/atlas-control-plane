@@ -51,6 +51,7 @@ ROLE_ROUTES = (
     ("POST", "/api/workflow-triggers/{trigger}/fire", {}, (True, True, False, False, False)),
     ("POST", "/api/workers", {"id": "{worker}", "name": "Registry check", "base_url": "{worker_url}"}, (True, False, False, False, False)),
     ("POST", "/api/workers/{worker}/sync-mode", {"sync_mode": "disabled"}, (True, False, False, False, False)),
+    ("POST", "/api/workers/{worker}/gate-required", {"gate_required": False}, (True, False, False, False, False)),
     ("POST", "/api/workers/poll", {}, (True, True, False, False, False)),
     ("POST", "/api/workers/{worker}/poll", {}, (True, True, False, False, False)),
     ("POST", "/api/workspaces", {"worker_id": "{worker}", "workspace_key": "role-{role}", "workspace_dir": "/tmp/role-check"}, (True, True, False, False, False)),

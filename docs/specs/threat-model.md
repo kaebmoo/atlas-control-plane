@@ -55,12 +55,14 @@ The gate exercises both sides of the checkpoint in
 `scripts/check_workflows.py::check_terminal_checkpoint_recovery` and cancellation
 in `scripts/check_workflows.py::check_cancel_interrupted_callback`.
 
-With stop-on-first-failure, plain resume retries any visit recorded as failed while
-the run was paused. That includes a failed job, rejected output or manager decision
-from a successful job, and a job wait timeout where Atlas only attempts to cancel
-the old job, which may still be running. Continue-on-failure records the failure and
-advances the queue. If the checkpoint write rolls back, Atlas tries to mark the
-attempt failed separately and fails the run from running or paused.
+With stop-on-first-failure, plain resume can retry a visit to an unmarked worker
+recorded as failed while paused. That includes a failed job, rejected output or
+manager decision from a successful job, and a job wait timeout where Atlas only
+attempts to cancel the old job, which may still be running. For a marked worker,
+G4 refuses replay of the visit, including without a restart. Continue-on-failure
+records the failure and advances the queue. If the checkpoint write rolls back,
+Atlas tries to mark the attempt failed separately and fails the run from running
+or paused.
 
 Startup also recovers missing completion deliveries for completed webhook runs.
 The scan recognizes completion rows, including manual deliveries, by their SQL
@@ -77,10 +79,11 @@ Verified by `scripts/check_gate_approvers.py`.
   internal requester attribution (`workflow_runs.created_by`) and the eligibility snapshot
   stored with each approval. Eligibility is fixed per gate visit and re-checked against the
   live account inside the decision transaction.
-- **What exclusion does and does not attest.** `exclude_requester` removes the identified
-  requesting account. It does not attest the person behind a relay or shared credential, a
-  trigger creator, the workflow author, or a separate admin. Trigger-started runs are
-  attributed to `system:trigger`, so no person is excluded on them.
+- **Requester attribution.** `exclude_requester` removes the identified requesting
+  account, including the firing account on API trigger starts (ADR 0004 decision 12).
+  A relay or shared credential identifies the account used. A trigger creator
+  receipt records provenance. Scheduler and internal-event fires use `system:trigger`
+  and exclude no account.
 - **Override.** An active admin outside the snapshot decides only with explicit
   `override: true` and a mandatory reason. The excluded requester can never override. Valid
   reasons are non-secret operator-supplied audit text and stay in the chained audit only.
@@ -112,6 +115,50 @@ Verified by `scripts/check_gate_approvers.py`.
   recorded by reason code only, never by content.
 - **Out of G1.** Gate expiry, automatic decisions, artifact read ACLs, independent proof of
   a person's identity, per-tool approval, and reminder routing to named approvers.
+
+## Gate-required workers (G4, ADR 0004)
+
+The registry admin is trusted to mark every Atlas entry for the protected
+daemon and to isolate the package. A flag clear or an otherwise permitted
+delete removes protection and writes a chained audit record. The delete
+records the prior flag so a later reuse of the entry ID can be traced.
+Direct daemon access and unmarked aliases are out of scope.
+
+Atlas trusts the run snapshot, queue and gate decision state and checks
+the resolved worker and workspace at pre-push, submit and outbound
+admission. Persisted attempt references protect the same queued visit
+across restart, retry authorization and flag changes, including a plain
+resume after a paused failure. For older runs with no stored visit map,
+Atlas can seed the map from the immediately preceding attempt's state
+and the run's recorded failures. Work already admitted at a boundary
+can finish that operation. Polling, sync probes, daemon verification,
+per-tool approval, worker sandboxing and reversal of side effects have
+separate boundaries.
+
+- **Denial audit growth (accepted 2026-12-01).** Each non-preview
+  gate-required refusal writes an audit row, so an authenticated caller
+  can grow the log with repeated denials, including job submissions.
+  Preview refusals still return 403. Their auditing is bounded to one
+  denial per worker per 60 seconds using a 1,024-entry process-local
+  table. When full, the table suppresses new entries until one expires.
+- **Requester attribution (decision 12).** A firing account cannot
+  decide or override its run's restricted gates. Scheduled and
+  internal-event starts exclude nobody, including when the same person
+  created the trigger or caused its event. These gates still require
+  a G1 eligible account or an active, non-excluded admin using the
+  explicit, audited override with a valid reason.
+- **Mutable run inputs (accepted 2026-12-01, decision 13).** A release does
+  not freeze run inputs. Any caller with `workflows.run`, including
+  the excluded requester, can add artifacts or files to a non-terminal
+  run before dispatch, even after release. The artifact creation route also
+  accepts terminal runs, while the file upload route requires a non-terminal
+  run. File handoff reads the latest matching file artifacts at push time.
+  Prompts use artifact values loaded when the runner began executing
+  plus updates that runner made to its artifact map. The gate decision
+  provides no attestation of the
+  exact inputs received by the worker.
+
+[ADR 0004](../adr/0004-gate-required-workers.md#threat-model-delta-and-scope)
 
 ## Trust boundaries
 

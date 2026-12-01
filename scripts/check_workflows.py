@@ -1286,7 +1286,7 @@ def crash_during_terminal_checkpoint(
     db = Database(path)
 
     class Jobs(SelectiveFailJobService):
-        def submit(self, payload: dict, *, on_created=None) -> dict:
+        def submit(self, payload: dict, *, on_created=None, gate_source=None, gate_context=None) -> dict:
             if paused and not self.prompts:
                 runner.pause_run(run_id)
             return super().submit(payload, on_created=on_created)
@@ -1507,7 +1507,7 @@ def check_terminal_checkpoint_write_error() -> None:
                 return update(conn, run_id, fields)
 
             class Jobs(FakeJobService):
-                def submit(self, payload: dict, *, on_created=None) -> dict:
+                def submit(self, payload: dict, *, on_created=None, gate_source=None, gate_context=None) -> dict:
                     if paused:
                         runner.pause_run(db.list_workflow_runs()[0]["id"])
                     job = super().submit(payload)
@@ -1548,7 +1548,7 @@ def check_paused_failed_job_retry() -> None:
         })
 
         class Jobs(SelectiveFailJobService):
-            def submit(self, payload: dict, *, on_created=None) -> dict:
+            def submit(self, payload: dict, *, on_created=None, gate_source=None, gate_context=None) -> dict:
                 if not self.prompts:
                     run_id = db.list_workflow_runs()[0]["id"]
                     runner.pause_run(run_id)
@@ -1607,7 +1607,7 @@ class FakeJobService:
         self.prompts: list[str] = []
         self.payloads: list[dict] = []
 
-    def submit(self, payload: dict, *, on_created=None) -> dict:
+    def submit(self, payload: dict, *, on_created=None, gate_source=None, gate_context=None) -> dict:
         prompt = payload["prompt"]
         self.payloads.append(dict(payload))
         self.prompts.append(prompt)
@@ -1622,7 +1622,7 @@ class SelectiveFailJobService(FakeJobService):
         super().__init__(db, worker_id)
         self.failing_prompts = failing_prompts
 
-    def submit(self, payload: dict, *, on_created=None) -> dict:
+    def submit(self, payload: dict, *, on_created=None, gate_source=None, gate_context=None) -> dict:
         prompt = payload["prompt"]
         self.payloads.append(dict(payload))
         self.prompts.append(prompt)
@@ -1645,7 +1645,7 @@ class BlockingFakeJobService(FakeJobService):
         self.release = threading.Event()
         self.threads: list[threading.Thread] = []
 
-    def submit(self, payload: dict, *, on_created=None) -> dict:
+    def submit(self, payload: dict, *, on_created=None, gate_source=None, gate_context=None) -> dict:
         prompt = payload["prompt"]
         self.payloads.append(dict(payload))
         self.prompts.append(prompt)

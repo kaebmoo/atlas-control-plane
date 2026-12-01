@@ -177,6 +177,7 @@ Every error uses one JSON shape:
 | DELETE | `/api/workers/{worker_id}` | Delete worker and its workspaces (admin) |
 | POST | `/api/workers/{worker_id}/poll` | Poll one worker |
 | POST | `/api/workers/{worker_id}/sync-mode` | Set sync trust mode (admin); enabling `tunnel`/`forward_auth` runs a pre-enable sync probe — a failed probe returns 400 and leaves the mode unchanged; audited (`worker.sync_mode_changed`) |
+| POST | `/api/workers/{worker_id}/gate-required` | Set the gate requirement (admin), with a chained audit for changes |
 | GET | `/api/workspaces` | List workspaces |
 | POST | `/api/workspaces` | Create/upsert workspace |
 | GET | `/api/workspaces/{workspace_id}` | Get workspace |
@@ -301,7 +302,7 @@ curl -sS -X POST "$BASE_URL/api/workers" \
 token. The response never returns the secret:
 
 ```json
-{"worker":{"id":"wrk_xxx","name":"Reporter","token_set":true,"status":"unknown"}}
+{"worker":{"id":"wrk_xxx","name":"Reporter","token_set":true,"gate_required":false,"status":"unknown"}}
 ```
 
 Saving through the API does not poll automatically. Follow with:
@@ -312,6 +313,44 @@ curl -sS -X POST "$BASE_URL/api/workers/wrk_xxx/poll"
 
 Polling returns 200 even when the worker is offline; inspect `status: "offline"`
 and `last_error`.
+
+### Gate-required workers
+
+Every public Worker includes the boolean `gate_required`, defaulting to
+`false` on new and migrated entries. Admins set it through
+`POST /api/workers/{worker_id}/gate-required` with a body containing exactly
+`{"gate_required":true}` or `{"gate_required":false}`. Upsert and polling
+leave the flag under the setter's control. Success is HTTP 200 `{worker}`.
+Authentication and permission checks keep their HTTP 401/403 responses.
+After those checks, Atlas looks up the worker before validating the body.
+An unknown ID returns HTTP 404 `{"error":"not found"}`. Invalid JSON,
+missing, extra or duplicate fields, and non-boolean values return HTTP 400
+`{"error":"invalid_gate_required"}`. A same-value request changes neither
+the timestamp nor the audit log.
+
+HTTP 403 `{"error":"worker_gate_required","worker_id":"wrk_xxx"}` identifies
+a refused worker. It can come from an otherwise valid `POST /api/jobs` (the winning target or
+a known handoff target), `POST /api/routes/resolve` (the winning preview
+target), or these routes when they need to invoke the selected builder:
+
+- `POST /api/workflows/draft`
+- `POST /api/workflows/{workflow_id}/suggest-triggers`
+- `POST /api/workflows/{workflow_id}/explain`
+- `POST /api/workflows/suggest-workers`
+- `POST /api/workflows/{workflow_id}/repair`
+
+A refused builder call ends the request, including when the worker is
+marked after submit but before outbound admission. Existing local results
+remain available on paths that take them without invoking a builder.
+
+Background refusals put `worker_gate_required` in the existing workflow
+node, job, or handoff error field as applicable. If the snapshot guard qualifies
+but the visit has a prior attempt, Atlas uses `worker_gate_required_recovery_replay`.
+This includes a plain resume after a work attempt failed or timed out while paused, without
+an Atlas restart. Starts and resumes retain their existing HTTP 202
+envelopes and the explicit authorization requirement for interrupted work.
+A late handoff refusal preserves the terminal parent outcome. See
+[Gate-required workers](../concepts-en.md#17-gate-required-workers).
 
 ### Create or update a Workspace
 
@@ -624,6 +663,31 @@ A status-only PUT to `draft` or `disabled` skips selector validation
 and preserves the stored graph. Graph edits apply the validation for the
 resulting status.
 
+### Gate-required worker pin validation
+
+A worker or manager pin to a marked worker, directly or through its workspace,
+must have a qualifying guard. A failing pin returns HTTP 400 with
+`{"error":"workflow_worker_gate_required","worker_id":"wrk_xxx","node_key":"send","reason":"invalid_predecessor"}`.
+This applies to `POST /api/workflows`, `PUT /api/workflows/{workflow_id}`,
+`POST /api/workflows/{workflow_id}/validate`, `POST /api/packs/import`,
+and invalid final results from draft and repair. A draft may use its existing
+single correction attempt and repair may ask an admitted builder to fix the
+graph. Malformed approver selectors still use `invalid_gate_approvers`.
+
+| `reason` | Condition |
+| --- | --- |
+| `node_is_start` | The protected node is the graph start. |
+| `missing_incoming_edges` | The protected node has no incoming edge. |
+| `invalid_predecessor` | The incoming edges fail the direct-gate or single `all` join rule. |
+| `guard_join_is_start` | The guarding join is the graph start. |
+| `guard_join_missing_incoming_edges` | The guarding join has no incoming edge. |
+| `guard_gate_requires_approvers_and_exclusion` | A guarding gate lacks valid `approvers` with `exclude_requester: true`. |
+
+A PUT with the same effective graph and policy skips this pin check unless
+it transitions to `active`. Omitted graph or policy inherits the stored value.
+The comparison treats a null whole policy as `{}` and ignores key order and
+whitespace. Array order and nested key presence still matter.
+
 ### Workflow status is execution policy
 
 `status` accepts exactly `draft`, `active`, or `disabled` (on create, omitted or
@@ -662,10 +726,10 @@ refresh, present a merge choice, and avoid silently overwriting another user.
 
 ### Input/output interface (v1)
 
-`interface` is optional and nullable — see
-[ADR 0002](adr/0002-workflow-interface-contract.md) for the full contract and
+`interface` is optional and nullable. See
+[ADR 0002](../adr/0002-workflow-interface-contract.md) for the full contract and
 [Workflow Definition Schema](workflow-definition.schema.json) (`$defs.workflowInterface`)
-for the exact shape:
+for the exact shape.
 
 ```json
 {
@@ -959,6 +1023,9 @@ A state-changing pause, ordinary resume, or cancel writes one audit row with the
 the pending approvals cancelled by that request in `details.cancelled_approval_ids`.
 Cancelling a run also requests cancellation of active jobs linked to interrupted attempts.
 Recovery retry authorization continues to use `workflow.recovery_retry_authorized`.
+A gate-required destination still refuses replay of a visit with a prior attempt,
+including on plain resume after a paused failure. See
+[Gate-required workers](../concepts-en.md#17-gate-required-workers).
 
 ## 9. Artifacts and Files
 
@@ -1080,10 +1147,11 @@ For restricted gates, Atlas saves the eligible account IDs when the visit
 opens, using the union of active deciders matched by username or role in
 the run's graph snapshot. Names that no longer match an active decider
 are skipped. With `exclude_requester: true`, Atlas saves and excludes the
-direct requesting account even if it did not match a selector. Direct starts
-authenticated with a real account include relay service accounts and keep
-the original requester through hold and resume. ID-less starts, internal
-starts, pre-G1 runs without a requester, and trigger starts exclude nobody.
+requesting account even if it did not match a selector. Direct API starts
+and API trigger fires use the authenticated account, which may be a relay
+service account. The run keeps its original requester through hold and resume.
+ID-less starts, scheduler and Atlas internal starts, and pre-G1 runs without
+a requester exclude no account.
 Repeated inserts preserve both snapshots. Each new visit takes new snapshots.
 
 Restricted member decisions require a saved account ID and the account's
@@ -1192,8 +1260,14 @@ and internal starts, including nested run objects in fire results, run
 controls and approval decisions. Direct runs and historical runs without
 recorded provenance omit `trigger`. The receipt is readable with `read`
 and is separate from business input, worker payloads and completion webhooks.
-Trigger runs are attributed internally to `system:trigger` for requester
-exclusion, regardless of who created or fired the trigger.
+Under [ADR 0004 decision 12](../adr/0004-gate-required-workers.md#owner-decisions-2026-12-01),
+a run started by `POST /api/workflow-triggers/{trigger_id}/fire` uses the firing
+identity as its private requester for every accepted trigger type, including
+pack-imported triggers. Atlas uses the account ID or `system:local` /
+`system:legacy` for an ID-less caller. A firing account is excluded from
+deciding or overriding a gate with `exclude_requester: true`. Scheduler ticks
+and Atlas internal-event fires use `system:trigger` and exclude no account.
+The trigger creator receipt records provenance only.
 
 ## 12. Audit
 
@@ -1213,6 +1287,23 @@ with the successful decision and records `run_id`, `node_key`, `caller_user_id`,
 denial writes `approval.decision_denied` with the same identifying fields,
 omitting the reason. Invalid-reason denials add `error: "invalid_override_reason"`.
 The attempted or committed `decision` is `approved`, `rejected` or `chosen`.
+
+Worker gate audits are keyed by worker ID:
+
+- `worker.gate_required_changed` records boolean `{old,new}` in the same
+  transaction as a changed flag.
+- `worker.gate_required_denied` records `source` as `job`, `route_preview`,
+  `workflow`, `handoff`, or `builder`, with `run_id` and `node_key` when
+  available. A replay denial adds `reason: "recovery_replay"`,
+  `prior_attempt_ids`, and `prior_job_ids` when known. Atlas uses the request
+  or inherited actor.
+- `worker.delete` includes the prior `{gate_required}` boolean, including
+  `false`, in the deletion transaction. The job-history restriction still applies.
+
+Each non-preview gate refusal is audited. Previews return HTTP 403 on every
+refusal, with at most one denial audit per worker per 60 seconds across callers.
+Atlas keeps a process-local table of at most 1,024 live entries, removes expired
+entries and suppresses new reservations when full. Restarting resets the window.
 
 For compliance hand-off, `from`/`to` (inclusive ISO 8601 date or timestamp) bound
 the entries and `format=csv` exports them as CSV — same conventions as
@@ -1527,7 +1618,7 @@ payload with send-time stamps added on dispatch.
 
 ## 15. OpenAPI 3.1
 
-[openapi.yaml](openapi.yaml) defines 64 paths and 84 operations, including
+[openapi.yaml](openapi.yaml) defines 65 paths and 85 operations, including
 security schemes, parameters, request bodies, response wrappers, and schema
 references. It can drive Swagger UI, Redoc, code generation, or contract tests.
 

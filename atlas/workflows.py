@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from .db import (
     APPROVAL_DECIDER_ROLES,
+    GATE_REQUIRED_VISITS,
     ROLES,
     ApprovalNotEligible,
     Database,
@@ -29,11 +30,13 @@ from .jobs import (
     JOB_EXECUTION_MODES,
     UPSTREAM_INPUT_MAX_BYTES,
     UPSTREAM_INPUT_MAX_FILES,
+    _WorkerGateContext,
     _validate_collect_files,
     artifact_max_files_cap,
+    check_worker_gate_required,
 )
 from .outbound import OutboundService, resolve_outbound_target
-from .router import Router
+from .router import Router, WorkerGateRequired
 from .sync_files import SyncFileError, _reject_unsafe_path
 from .thclaws_client import ThClawsClient
 from .usage import elapsed_seconds
@@ -48,6 +51,14 @@ class InvalidGateApprovers(ValueError):
         super().__init__(f"invalid_gate_approvers: {node_key}: {reason}")
         self.reason = reason
         self.payload = {"error": "invalid_gate_approvers", "node_key": node_key, "reason": reason}
+
+
+class WorkflowWorkerGateRequired(ValueError):
+    def __init__(self, worker_id: str, node_key: str, reason: str):
+        super().__init__(f"workflow_worker_gate_required: {node_key} targets {worker_id}: {reason}")
+        self.payload = {
+            "error": "workflow_worker_gate_required", "worker_id": worker_id, "node_key": node_key, "reason": reason,
+        }
 
 
 def validate_gate_approvers(
@@ -527,6 +538,67 @@ def validate_workflow_references(db: Any, graph: dict[str, Any], policy: dict[st
             raise ValueError(f"workflow node {node_id} role has no matching worker: {role}")
 
 
+def gate_required_guard_error(graph: dict[str, Any], node_key: str) -> str | None:
+    """Check immediate predecessors, including conditional edges."""
+    start = graph.get("start")
+    if not start or not node_key:
+        return "invalid_predecessor"
+    if node_key == start:
+        return "node_is_start"
+    nodes = {node["id"]: node for node in graph.get("nodes") or []
+             if isinstance(node, dict) and isinstance(node.get("id"), str)}
+    edges = graph.get("edges") or []
+
+    def incoming(key: str) -> list[dict[str, Any]]:
+        predecessors = []
+        for edge in edges:
+            if isinstance(edge, dict) and edge.get("to") == key:
+                source = edge.get("from")
+                predecessors.append(nodes.get(source, {}) if isinstance(source, str) else {})
+        return predecessors
+
+    predecessors = incoming(node_key)
+    if not predecessors:
+        return "missing_incoming_edges"
+    if any(source.get("type") != "human_gate" for source in predecessors):
+        join = predecessors[0]
+        if len(predecessors) != 1 or join.get("type") != "join" or join.get("mode", "all") != "all":
+            return "invalid_predecessor"
+        if join.get("id") == start:
+            return "guard_join_is_start"
+        predecessors = incoming(join["id"])
+        if not predecessors:
+            return "guard_join_missing_incoming_edges"
+        if any(source.get("type") != "human_gate" for source in predecessors):
+            return "invalid_predecessor"
+    reason = "guard_gate_requires_approvers_and_exclusion"
+    for gate in predecessors:
+        try:
+            validate_gate_approvers([gate])
+        except InvalidGateApprovers:
+            return reason
+        if gate.get("approvers", {}).get("exclude_requester") is not True:
+            return reason
+    return None
+
+
+def validate_gate_required_pins(db: Database, graph: dict[str, Any]) -> None:
+    for node in graph.get("nodes") or []:
+        if not isinstance(node, dict) or node.get("type") not in ("worker", "manager"):
+            continue
+        worker_id = node.get("worker_id")
+        workspace_id = node.get("workspace_id")
+        if workspace_id:
+            workspace = db.get_workspace(workspace_id)
+            if workspace:
+                worker_id = workspace["worker_id"]
+        if worker_id and db.worker_gate_required(worker_id):
+            node_key = node.get("id", "")
+            reason = gate_required_guard_error(graph, node_key)
+            if reason:
+                raise WorkflowWorkerGateRequired(worker_id, node_key, reason)
+
+
 def render_prompt(
     template: str,
     input: dict[str, Any] | None = None,
@@ -650,10 +722,10 @@ class WorkflowRunner:
         validate_workflow_graph(graph, policy)
         self._validate_callback_nodes_supported(graph)
         created_by = "system:internal"
-        if _trigger is not None:
-            created_by = "system:trigger"
-        elif identity is not None:
+        if identity is not None:
             created_by = identity.get("id") or f"system:{identity['username']}"
+        elif _trigger is not None:
+            created_by = "system:trigger"
         run = self._create_run(
             graph,
             policy,
@@ -1342,17 +1414,19 @@ class WorkflowRunner:
                         node_counts = counters["node_counts"]
                         node_counts[node_key] = int(node_counts.get(node_key) or 0) + 1
                         _check_limit(policy, "max_attempts_per_node", node_counts[node_key] - 1)
-                        self.db.update_workflow_run(run_id, current_nodes=[node_key, *ready], counters=counters)
-                        runtime_node = self.db.create_workflow_node(
-                            {
-                                "run_id": run_id,
-                                "node_key": node_key,
-                                "state": "running",
-                                "attempt": node_counts[node_key],
-                                "input_artifacts": list(artifacts),
-                                "started_at": now_iso(),
-                            }
-                        )
+                        attempt = {
+                            "run_id": run_id,
+                            "node_key": node_key,
+                            "state": "running",
+                            "attempt": node_counts[node_key],
+                            "input_artifacts": list(artifacts),
+                            "started_at": now_iso(),
+                        }
+                        if node_type in {"worker", "manager"}:
+                            runtime_node = self.db.start_workflow_worker_visit(attempt, [node_key, *ready], counters)
+                        else:
+                            self.db.update_workflow_run(run_id, current_nodes=[node_key, *ready], counters=counters)
+                            runtime_node = self.db.create_workflow_node(attempt)
                         self.db.append_workflow_event(
                             run_id,
                             "node_started",
@@ -1409,6 +1483,8 @@ class WorkflowRunner:
                     output_artifacts: list[str] = []
                     manager_decision = None
                     if node_submit is not None:
+                        payload = node_submit["payload"]
+                        gate_context = self._worker_gate_context(run_id, node_key, runtime_node["id"], payload)
                         # Outside the run lock: the bounded-but-blocking push (mirrors the
                         # unlocked _wait_for_job below), then the fast submit under the lock again.
                         if node_submit["do_push"]:
@@ -1419,13 +1495,17 @@ class WorkflowRunner:
                             # the side-effect.
                             _check_budget(policy, int(counters.get("budget_units_spent") or 0), _node_budget_units(node))
                             _check_deadline(deadline)
+                            check_worker_gate_required(
+                                self.db, payload["worker_id"], payload.get("workspace_id"),
+                                source="workflow", context=gate_context,
+                            )
                             self._push_files_to_worker(
                                 run,
                                 node,
-                                node_submit["payload"]["worker_id"],
+                                payload["worker_id"],
                                 node_submit["pushes"],
                                 node_submit["files_dir"],
-                                workspace_id=node_submit["payload"].get("workspace_id"),
+                                workspace_id=payload.get("workspace_id"),
                             )
                         with self._thread_lock:
                             # Re-check under the lock: the push above ran UNLOCKED for up to the
@@ -1442,11 +1522,17 @@ class WorkflowRunner:
                                 raise _WorkflowCancelled()
                             _check_deadline(deadline)
                             job = self._reserve_and_submit_job(
-                                run, node, node_submit["payload"], policy, counters, runtime_node["id"]
+                                run, node, payload, policy, counters, gate_context,
                             )
                     if job:
-                        job = self._wait_for_job(job["id"], run["id"], deadline)
+                        try:
+                            job = self._wait_for_job(job["id"], run["id"], deadline)
+                        finally:
+                            take_denial = getattr(self.job_service, "take_job_gate_denial", None)
+                            denial = take_denial(job["id"]) if callable(take_denial) else None
                         counters["jobs_started"] += 1
+                        if denial is not None:
+                            raise denial
                         if job["state"] != "succeeded":
                             raise ValueError(f"workflow node {node_key} job {job['id']} ended as {job['state']}")
                         if node.get("collect_required"):
@@ -1834,6 +1920,41 @@ class WorkflowRunner:
         self.db.append_workflow_event(run_id, event_type, decision, node_key=decision["manager"])
         self.db.audit(f"workflow.{event_type}", "workflow_run", run_id, decision)
 
+    def _worker_gate_context(
+        self, run_id: str, node_key: str, workflow_node_id: str, payload: dict[str, Any],
+    ) -> _WorkerGateContext:
+        worker_id = payload["worker_id"]
+
+        def verify() -> bool:
+            try:
+                run = self.db.get_workflow_run(run_id, private=True)
+                if not run or run["created_by"] is None:
+                    return False
+                graph = run["graph_snapshot"]
+                validate_workflow_graph(graph, run.get("policy_snapshot"))
+            except (ValueError, TypeError, RecursionError):
+                return False
+            node = next((node for node in graph["nodes"] if node["id"] == node_key), None)
+            if not node or node["type"] not in {"worker", "manager"} or gate_required_guard_error(graph, node_key):
+                return False
+            counters = run["counters"]
+            visits = counters.get(GATE_REQUIRED_VISITS) if isinstance(counters, dict) else None
+            visit = visits.get(node_key) if isinstance(visits, dict) else None
+            attempts = visit.get("attempt_ids") if isinstance(visit, dict) else None
+            if not isinstance(attempts, list) or workflow_node_id not in attempts or not all(isinstance(attempt, str) for attempt in attempts):
+                return False
+            prior_attempts = tuple(attempt_id for attempt_id in attempts if attempt_id != workflow_node_id)
+            if prior_attempts:
+                prior_jobs = []
+                for attempt_id in prior_attempts:
+                    attempt = self.db.get_workflow_node(attempt_id)
+                    if attempt and attempt.get("job_id"):
+                        prior_jobs.append(attempt["job_id"])
+                raise WorkerGateRequired(worker_id, prior_attempt_ids=prior_attempts, prior_job_ids=tuple(prior_jobs))
+            return True
+
+        return _WorkerGateContext(run_id, node_key, workflow_node_id, worker_id, payload.get("workspace_id"), verify)
+
     def _reserve_and_submit_job(
         self,
         run: dict[str, Any],
@@ -1841,7 +1962,7 @@ class WorkflowRunner:
         payload: dict[str, Any],
         policy: dict[str, Any],
         counters: dict[str, Any],
-        runtime_node_id: str,
+        gate_context: _WorkerGateContext,
     ) -> dict[str, Any]:
         """Budget-check, submit the job, and record the reservation. Fast (submit only starts a
         thread), so it stays under the run lock; the slow file push happens before this, unlocked."""
@@ -1854,7 +1975,9 @@ class WorkflowRunner:
         # globs, and read as "no artifacts" by collect_required.
         job = self.job_service.submit(
             payload,
-            on_created=lambda created: self.db.update_workflow_node(runtime_node_id, job_id=created["id"]),
+            on_created=lambda created: self.db.update_workflow_node(gate_context.workflow_node_id, job_id=created["id"]),
+            gate_source="workflow",
+            gate_context=gate_context,
         )
         counters["budget_units_spent"] = int(counters.get("budget_units_spent") or 0) + cost
         self.db.update_workflow_run(run["id"], counters=counters)
@@ -2270,7 +2393,10 @@ class WorkflowTriggerService:
             return None
         return run, str(url), level, int(thresholds[level - 1]), age_hours
 
-    def fire_trigger(self, trigger_id: str, payload: dict[str, Any] | None = None, dedupe_key: str | None = None) -> dict[str, Any]:
+    def fire_trigger(
+        self, trigger_id: str, payload: dict[str, Any] | None = None, dedupe_key: str | None = None, *,
+        _identity: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         trigger = self.db.get_workflow_trigger(trigger_id)
         if not trigger:
             raise ValueError(f"Unknown workflow_trigger_id: {trigger_id}")
@@ -2302,7 +2428,7 @@ class WorkflowTriggerService:
         fired_at = now_iso()
         try:
             receipt = {key: trigger[key] for key in ("id", "created_by", "created_by_username")}
-            run = self.runner.start_workflow(trigger["workflow_definition_id"], payload, _trigger=receipt)
+            run = self.runner.start_workflow(trigger["workflow_definition_id"], payload, identity=_identity, _trigger=receipt)
             event = self.db.append_workflow_trigger_event(trigger_id, "started", payload=payload, run_id=run["id"], dedupe_key=dedupe_key)
             updated = self.db.update_workflow_trigger(
                 trigger_id,

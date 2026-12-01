@@ -9,8 +9,10 @@ from typing import Any
 from .db import ROLES, WORKFLOW_STATUSES, Database
 from .workflow_interface import validate_interface
 from .workflows import (
+    WorkflowWorkerGateRequired,
     next_fire_at_for_trigger,
     validate_gate_approvers,
+    validate_gate_required_pins,
     validate_workflow_graph,
     validate_workflow_policy,
     validate_workflow_references,
@@ -125,10 +127,14 @@ def _validate_pack_references(db: Database, bundle: dict[str, Any]) -> None:
     API can't drift on node-vs-policy consistency, workspace↔worker ownership, or allow-list
     existence. allow_unresolved_roles=True keeps role-only nodes portable across instances."""
     for index, workflow in enumerate(bundle["workflows"]):
+        graph = workflow.get("graph") or {}
         try:
             validate_workflow_references(
-                db, workflow.get("graph") or {}, workflow.get("policy") or {}, allow_unresolved_roles=True
+                db, graph, workflow.get("policy") or {}, allow_unresolved_roles=True
             )
+            validate_gate_required_pins(db, graph)
+        except WorkflowWorkerGateRequired:
+            raise
         except ValueError as exc:
             raise ValueError(f"pack workflow {index}: {exc}") from exc
 

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .db import Database, now_iso
-from .router import Router
+from .router import Router, WorkerGateRequired
 from .sync_files import SyncFileError, _reject_unsafe_path, store_bytes
 from .thclaws_client import (
     SseEvent,
@@ -43,6 +43,44 @@ UPSTREAM_ARTIFACT_MAX_BYTES = 300 * 1024 * 1024
 UPSTREAM_INPUT_MAX_FILES = 100
 UPSTREAM_INPUT_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_SYNC_MAX_FILES = 200
+_PREVIEW_DENIAL_WINDOW_SECONDS = 60
+_PREVIEW_DENIAL_CAPACITY = 1024
+
+
+@dataclass(frozen=True)
+class _WorkerGateContext:
+    run_id: str
+    node_key: str
+    workflow_node_id: str
+    worker_id: str
+    workspace_id: str | None
+    verify: Callable[[], bool]
+
+
+def check_worker_gate_required(
+    db: Database, worker_id: str, workspace_id: str | None, *, source: str,
+    context: _WorkerGateContext | None = None,
+    reserve_preview_denial: Callable[[str], bool] | None = None,
+) -> None:
+    if not db.worker_gate_required(worker_id):
+        return
+    denial = WorkerGateRequired(worker_id)
+    if context is not None and (context.worker_id, context.workspace_id) == (worker_id, workspace_id):
+        try:
+            if context.verify():
+                return
+        except WorkerGateRequired as exc:
+            denial = exc
+    if reserve_preview_denial is None or reserve_preview_denial(worker_id):
+        details: dict[str, Any] = {"source": source}
+        if context is not None:
+            details.update(run_id=context.run_id, node_key=context.node_key)
+        if denial.prior_attempt_ids:
+            details.update(reason="recovery_replay", prior_attempt_ids=denial.prior_attempt_ids)
+            if denial.prior_job_ids:
+                details["prior_job_ids"] = denial.prior_job_ids
+        db.audit("worker.gate_required_denied", "worker", worker_id, details)
+    raise denial
 
 
 def sync_max_files_cap() -> int:
@@ -361,8 +399,25 @@ class JobManager:
         self.trigger_service: Any = None
         self._threads: dict[str, threading.Thread] = {}
         self._lock = threading.RLock()
+        self._preview_denials: dict[str, float] = {}
+        self._preview_denials_lock = threading.Lock()
+        self._gate_submissions: dict[str, tuple[_WorkerGateContext | None, str]] = {}
+        self._job_gate_denials: dict[str, WorkerGateRequired | None] = {}
         self._reaper_stop: threading.Event | None = None
         self._reaper_thread: threading.Thread | None = None
+
+    def _reserve_preview_denial(self, worker_id: str) -> bool:
+        with self._preview_denials_lock:
+            now = time.monotonic()
+            while self._preview_denials:
+                oldest = next(iter(self._preview_denials))
+                if self._preview_denials[oldest] > now:
+                    break
+                del self._preview_denials[oldest]
+            if worker_id in self._preview_denials or len(self._preview_denials) >= _PREVIEW_DENIAL_CAPACITY:
+                return False
+            self._preview_denials[worker_id] = now + _PREVIEW_DENIAL_WINDOW_SECONDS
+            return True
 
     def submit(
         self,
@@ -370,6 +425,8 @@ class JobManager:
         *,
         explicit_id: str | None = None,
         on_created: Callable[[dict[str, Any]], None] | None = None,
+        gate_context: _WorkerGateContext | None = None,
+        gate_source: str = "job",
     ) -> dict[str, Any]:
         # on_created runs with the created job row AFTER it exists but BEFORE dispatch starts, so
         # a caller can bind its own row to the job while nothing can observe the job yet. The
@@ -415,6 +472,12 @@ class JobManager:
             route_payload["conversation_id"] = conversation_id
         decision = self.router.resolve(route_payload)
         handoff = self._resolve_handoff(payload)
+        check_worker_gate_required(
+            self.db, decision.worker["id"], decision.workspace["id"] if decision.workspace else None,
+            source=gate_source, context=gate_context,
+        )
+        if handoff:
+            check_worker_gate_required(self.db, handoff["worker_id"], handoff["workspace_id"], source="handoff")
 
         if not conversation_id:
             conversation = self.db.create_conversation(
@@ -468,8 +531,16 @@ class JobManager:
             )
         if on_created is not None:
             on_created(job)
+        with self._lock:
+            self._gate_submissions[job["id"]] = (gate_context, gate_source)
+            if gate_context is not None or gate_source == "builder":
+                self._job_gate_denials[job["id"]] = None
         self._start_thread(job["id"])
         return self.db.get_job(job["id"]) or job
+
+    def take_job_gate_denial(self, job_id: str) -> WorkerGateRequired | None:
+        with self._lock:
+            return self._job_gate_denials.pop(job_id, None)
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         job = self.db.get_job(job_id)
@@ -613,6 +684,16 @@ class JobManager:
         }
 
     def _run(self, job_id: str) -> None:
+        try:
+            self._dispatch_job(job_id)
+        finally:
+            with self._lock:
+                self._gate_submissions.pop(job_id, None)
+                if self._job_gate_denials.get(job_id) is None:
+                    self._job_gate_denials.pop(job_id, None)
+                self._threads.pop(job_id, None)
+
+    def _dispatch_job(self, job_id: str) -> None:
         job = self.db.get_job(job_id)
         if not job:
             return
@@ -622,8 +703,6 @@ class JobManager:
             self.db.update_job(job_id, state="failed", error="Worker disappeared", collection_inflight=0, finished_at=now_iso())
             self.db.append_job_event(job_id, "error", {"error": "Worker disappeared"})
             self._record_job_usage(job_id)
-            with self._lock:
-                self._threads.pop(job_id, None)
             return
 
         # Atomically claim queued -> running, but only if no cancel has been requested. This
@@ -635,8 +714,6 @@ class JobManager:
                 self.db.append_job_event(job_id, "state", {"state": "cancelled"})
                 self.db.audit("job.cancelled", "job", job_id)
                 self._record_job_usage(job_id)
-            with self._lock:
-                self._threads.pop(job_id, None)
             return
         self.db.append_job_event(job_id, "state", {"state": "running"})
         # A continued session shares thClaws's mutable session-scoped artifact snapshot. Claim
@@ -651,11 +728,34 @@ class JobManager:
                 self.db.append_job_event(job_id, "state", {"state": "cancelled"})
                 self.db.audit("job.cancelled", "job", job_id)
                 self._record_job_usage(job_id)
-                with self._lock:
-                    self._threads.pop(job_id, None)
                 return
         client = ThClawsClient(worker["base_url"], worker.get("token"), timeout=self.request_timeout_seconds)
-        if (job.get("execution") or "stream") == "callback":
+        callback = job.get("execution") == "callback"
+        with self._lock:
+            gate_context, gate_source = self._gate_submissions.get(job_id, (None, "job"))
+        parent_job_id = job.get("parent_job_id")
+        try:
+            check_worker_gate_required(
+                self.db, job["worker_id"], workspace["id"] if workspace else None,
+                source=gate_source, context=gate_context,
+            )
+        except WorkerGateRequired as exc:
+            with self._lock:
+                if job_id in self._job_gate_denials:
+                    self._job_gate_denials[job_id] = exc.with_traceback(None)
+                if parent_job_id:
+                    parent = self.db.get_job(parent_job_id)
+                    if parent and parent.get("handoff_job_id") == job_id:
+                        self._record_handoff_failure(parent_job_id, str(exc))
+            if callback:
+                self._finish_failed_dispatch(job_id, job, "failed", str(exc))
+            else:
+                self.db.update_job(job_id, state="failed", error=str(exc), collection_inflight=0, finished_at=now_iso())
+                self.db.release_session_lease(job_id)
+                self.db.append_job_event(job_id, "error", {"error": str(exc)})
+                self._record_job_usage(job_id)
+            return
+        if callback:
             # Fire-and-forget: handled OUTSIDE the stream path's try/finally on purpose. The
             # shared finally records usage whenever the job is terminal — but a fast callback
             # can terminal-ize the job while this thread is still unwinding, and its NULL-token
@@ -789,8 +889,6 @@ class JobManager:
             self.db.audit("job.failed", "job", job_id, {"error": str(exc)})
         finally:
             self._record_job_usage(job_id, usage, effective_model)
-            with self._lock:
-                self._threads.pop(job_id, None)
 
     def _run_callback_dispatch(
         self,
@@ -818,9 +916,6 @@ class JobManager:
             self.db.append_job_event(job_id, "callback_dispatch_unconfirmed", {"error": str(exc)})
         except Exception as exc:
             self._finish_failed_dispatch(job_id, job, "failed", str(exc))
-        finally:
-            with self._lock:
-                self._threads.pop(job_id, None)
 
     def _finish_failed_dispatch(self, job_id: str, job: dict[str, Any], state: str, error: str | None) -> None:
         """Terminal-ize a callback job whose dispatch definitively failed (or was cancelled
@@ -1510,6 +1605,7 @@ class JobManager:
                     "model": source.get("model") or "",
                 },
                 explicit_id=child_id,
+                gate_source="handoff",
             )
             self.db.update_job(source_job_id, handoff_job_id=child["id"], handoff_error=None)
             self.db.append_job_event(
@@ -1523,9 +1619,12 @@ class JobManager:
             )
             self.db.audit("job.handoff_started", "job", source_job_id, {"child_job_id": child["id"]})
         except Exception as exc:
-            self.db.update_job(source_job_id, handoff_error=str(exc))
-            self.db.append_job_event(source_job_id, "handoff_error", {"error": str(exc)})
-            self.db.audit("job.handoff_failed", "job", source_job_id, {"error": str(exc)})
+            self._record_handoff_failure(source_job_id, str(exc))
+
+    def _record_handoff_failure(self, source_job_id: str, error: str) -> None:
+        self.db.update_job(source_job_id, handoff_error=error)
+        self.db.append_job_event(source_job_id, "handoff_error", {"error": error})
+        self.db.audit("job.handoff_failed", "job", source_job_id, {"error": error})
 
     @staticmethod
     def _render_handoff_prompt(template: str, source: dict[str, Any], result: str) -> str:

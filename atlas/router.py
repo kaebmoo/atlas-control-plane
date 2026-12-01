@@ -6,6 +6,16 @@ from typing import Any
 from .db import Database
 
 
+class WorkerGateRequired(Exception):
+    def __init__(self, worker_id: str, *, prior_attempt_ids: tuple[str, ...] = (), prior_job_ids: tuple[str, ...] = ()):
+        self.worker_id = worker_id
+        self.prior_attempt_ids = prior_attempt_ids
+        self.prior_job_ids = prior_job_ids
+        self.code = "worker_gate_required_recovery_replay" if prior_attempt_ids else "worker_gate_required"
+        self.payload = {"error": "worker_gate_required", "worker_id": worker_id}
+        super().__init__(self.code)
+
+
 @dataclass(frozen=True)
 class RouteDecision:
     worker: dict[str, Any]

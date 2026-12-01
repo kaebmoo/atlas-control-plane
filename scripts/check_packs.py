@@ -33,7 +33,7 @@ class FakeJobService:
         self.worker_id = worker_id
         self.prompts: list[str] = []
 
-    def submit(self, payload: dict, *, on_created=None) -> dict:
+    def submit(self, payload: dict, *, on_created=None, gate_source=None, gate_context=None) -> dict:
         prompt = payload["prompt"]
         self.prompts.append(prompt)
         job = self.db.create_job({"worker_id": self.worker_id, "prompt": prompt, "state": "running"})

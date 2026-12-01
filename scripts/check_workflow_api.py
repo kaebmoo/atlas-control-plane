@@ -776,7 +776,7 @@ def check_milestone_7(runtime: AtlasRuntime, base_url: str, workflow_id: str) ->
     fail_job = {"flag": False}
     prompts: list[str] = []
 
-    def submit(payload: dict, *, on_created=None) -> dict:
+    def submit(payload: dict, *, on_created=None, gate_source=None, gate_context=None) -> dict:
         prompts.append(payload["prompt"])
         job = runtime.db.create_job(
             {"worker_id": builder["id"], "prompt": payload["prompt"], "state": "running"}
@@ -1233,7 +1233,7 @@ def check_milestones_13_and_15(runtime: AtlasRuntime, base_url: str) -> None:
 
     original_submit = runtime.jobs.submit
 
-    def submit(payload: dict, *, on_created=None) -> dict:
+    def submit(payload: dict, *, on_created=None, gate_source=None, gate_context=None) -> dict:
         job = runtime.db.create_job({"worker_id": worker["id"], "prompt": payload["prompt"], "state": "running"})
         runtime.db.append_job_text(job["id"], "recovered")
         runtime.db.update_job(job["id"], state="succeeded", finished_at=now_iso())
