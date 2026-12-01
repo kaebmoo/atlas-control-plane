@@ -12,7 +12,7 @@ python3 -m py_compile \
   fleet/fleet.py fleet/cdr.py fleet/__main__.py fleet/check_fleet.py \
   notify/notify.py notify/__main__.py notify/check_notify.py \
   scripts/check_workflows.py scripts/check_workflow_api.py scripts/check_workflow_interface.py scripts/check_usage.py \
-  scripts/check_auth.py scripts/check_guarantees.py scripts/check_gate_approvers.py scripts/check_migrations.py scripts/check_packs.py \
+  scripts/check_auth.py scripts/check_guarantees.py scripts/check_gate_approvers.py scripts/check_gate_required.py scripts/check_migrations.py scripts/check_packs.py \
   scripts/check_cdr.py scripts/check_byok_helper.py scripts/check_silo.py \
   scripts/check_jobs.py scripts/check_backup.py scripts/check_audit_fixes.py \
   scripts/check_docs.py scripts/check_stress.py scripts/check_fuzz.py \
@@ -35,6 +35,7 @@ python3 scripts/check_workflow_status.py     # status enforcement: draft/active/
 python3 scripts/check_auth.py
 python3 scripts/check_guarantees.py   # E1: guarantee evidence + independent role/route matrix
 python3 scripts/check_gate_approvers.py  # G1: gate approvers, bearer precedence, receipts
+python3 scripts/check_gate_required.py  # G4: gated worker admission, replay and audit
 python3 scripts/check_usage.py
 python3 scripts/check_migrations.py   # M3
 python3 scripts/check_packs.py        # M6 + M8 signing

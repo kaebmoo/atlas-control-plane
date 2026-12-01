@@ -962,17 +962,18 @@ def check_requester_and_trigger_receipts(f):
     manual = triggers["manual"]
     start_thread = f.runtime.workflows._start_background
     receipt = {"id": manual["id"], **creator_fields}
+    forged_fire = {**forged, "_identity": {"id": f.admin["id"], "username": f.admin["username"]}}
 
     def check_before_execution(run_id, graph, policy, payload):
         row = f.db.get_workflow_run(run_id)
-        assert row["trigger"] == receipt and f.requester(row) == "system:trigger"
+        assert row["trigger"] == receipt and f.requester(row) == f.caller["id"]
         return start_thread(run_id, graph, policy, payload)
 
     payload = {"trigger_id": "untrusted business field", "created_by": "untrusted business field",
                "_meta": {"reply": {"mode": "webhook", "callback_url": f.receiver.url + "/trigger-completion"}}}
     with patch.object(f.runtime.workflows, "_start_background", side_effect=check_before_execution):
         fired = f.api("POST", f"{TRIGGERS}/{manual['id']}/fire",
-                      {"payload": payload, "dedupe_key": "manual", **forged}, token=f.admin_token, status=202)
+                      {"payload": payload, "dedupe_key": "manual", **forged_fire}, token=f.token, status=202)
     assert fired["run"]["input"] == payload and fired["run"]["trigger"] == receipt
     ignored = f.api("POST", f"{TRIGGERS}/{manual['id']}/fire", {"dedupe_key": "manual"}, status=202)
     assert ignored["run"] is None and ignored["event"]["state"] == "ignored"
@@ -981,25 +982,38 @@ def check_requester_and_trigger_receipts(f):
     disabled = f.api("POST", f"{TRIGGERS}/{manual['id']}/fire", {}, status=202)
     assert disabled["run"] is None and disabled["event"]["state"] == "ignored"
     assert all(disabled["trigger"][key] == value for key, value in creator_fields.items())
-    webhook = f.api("POST", f"{TRIGGERS}/{triggers['webhook']['id']}/fire", {"payload": {}}, status=202)
+    webhook = f.api("POST", f"{TRIGGERS}/{triggers['webhook']['id']}/fire", {"payload": {}, **forged_fire},
+                    token=f.token, status=202)
     f.db.update_workflow_trigger(triggers["schedule"]["id"], {"next_fire_at": "2000-01-01T00:00:00Z"})
     f.runtime.triggers.scheduler_tick()
     event = next(event for event in f.db.list_workflow_trigger_events(triggers["schedule"]["id"])
                  if event["state"] == "started")
     scheduled = f.db.get_workflow_run(event["run_id"])
     internal, = f.runtime.triggers.fire_internal("artifact_created", {"artifact_id": "fixture"}, "internal")
-    packed_fire = f.api("POST", f"{TRIGGERS}/{packed['id']}/fire", {}, status=202)
-    cases = ((manual, fired["run"]), (triggers["webhook"], webhook["run"]), (triggers["schedule"], scheduled),
-             (triggers["artifact_created"], internal["run"]), (packed, packed_fire["run"]))
-    for trigger, run in cases:
+    schedule_fire = f.api("POST", f"{TRIGGERS}/{triggers['schedule']['id']}/fire", forged_fire, token=f.token, status=202)
+    packed_fire = f.api("POST", f"{TRIGGERS}/{packed['id']}/fire", forged_fire, token=f.token, status=202)
+    cases = ((manual, fired["run"], True), (triggers["webhook"], webhook["run"], True),
+             (triggers["schedule"], scheduled, False), (triggers["artifact_created"], internal["run"], False),
+             (triggers["schedule"], schedule_fire["run"], True),
+             (packed, packed_fire["run"], True))
+    override = {"override": True, "reason": "Independent trigger review"}
+    for trigger, run, api_fire in cases:
         expected = {"id": trigger["id"], **creator_fields}
-        assert run["trigger"] == expected and f.requester(run) == "system:trigger"
+        assert run["trigger"] == expected and f.requester(run) == (f.caller["id"] if api_fire else "system:trigger")
         approval = f.waiting(run)
-        assert f.private(approval)["eligible_user_ids"] == [f.caller["id"]]
-        assert f.private(approval)["excluded_requester_id"] is None
+        assert f.private(approval)["eligible_user_ids"] == ([] if api_fire else [f.caller["id"]])
+        assert f.private(approval)["excluded_requester_id"] == (f.caller["id"] if api_fire else None)
         detail = f.api("GET", f"{RUNS}/{run['id']}", token=f.member_token)
         assert detail["run"]["trigger"] == expected
-        result = f.api("POST", f"{RUNS}/{run['id']}/cancel") if trigger["type"] == "schedule" else f.decide(approval)
+        if api_fire:
+            for body in (None, override):
+                assert f.decide(approval, body=body, token=f.token, status=403) == {"error": "approval_not_eligible"}
+            result = f.decide(approval, body=override, token=f.admin_token)
+            f.assert_receipt(result["approval"], f.admin, "admin_override")
+        elif trigger["type"] == "schedule":
+            result = f.api("POST", f"{RUNS}/{run['id']}/cancel")
+        else:
+            result = f.decide(approval)
         assert result["run"]["trigger"] == expected
     runs = f.api("GET", RUNS, token=f.member_token)["runs"]
     assert next(row for row in runs if row["id"] == fired["run"]["id"])["trigger"] == receipt

@@ -71,8 +71,9 @@
   — proposed approver role, per-gate eligibility snapshots, requester exclusion,
   and audited overrides.
 - [ADR 0004 — Gate-required workers](adr/0004-gate-required-workers.md)
-  — proposed worker registry flag, structural graph guard, and enforcement before
-  file push and job dispatch.
+  — admin-owned worker registry flag and structural graph guard enforced before
+  Atlas file push and job dispatch to marked workers. See the current guarantee
+  in [Status](status-en.md#2-what-is-shipped).
 - [ADR 0005 — SSO/OIDC](adr/0005-sso-oidc.md)
   — proposed Atlas-owned authorization-code flow, account linking, and the provider
   decisions required before implementation.

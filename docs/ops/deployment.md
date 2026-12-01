@@ -258,6 +258,14 @@ re-running is a no-op. Back up first — see [backup-restore.md](backup-restore.
 
 ## 6. thClaws worker connectivity
 
+For a protected capability, deploy a dedicated least-privilege worker and mark
+each Atlas registry entry for that daemon before use. As an admin, send
+`POST /api/workers/{id}/gate-required` with `{"gate_required":true}`, then
+smoke-test through a qualifying guarded workflow. The agent-builder T2 follow-up
+in `forge/atlas_export.py` is to turn `isolated_daemon_required` export metadata
+into this admin setter call after Atlas registration and before use.
+[ADR 0004](../adr/0004-gate-required-workers.md#threat-model-delta-and-scope)
+
 **Direction of traffic.** Atlas is the only party that initiates worker calls;
 workers do not pull work from Atlas. Plan the network accordingly:
 

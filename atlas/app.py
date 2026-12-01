@@ -37,10 +37,13 @@ from .db import (
     resolve_in_store,
 )
 from .docmd import render_markdown
-from .jobs import CallbackSessionPending, JobManager, TERMINAL_STATES, verify_callback_token
+from .jobs import (
+    CallbackSessionPending, JobManager, TERMINAL_STATES, check_worker_gate_required,
+    verify_callback_token,
+)
 from .outbound import OutboundService, OutboundSettings
 from .packs import export_pack, import_pack, list_available_packs
-from .router import Router
+from .router import Router, WorkerGateRequired
 from .thclaws_client import ThClawsClient, ThClawsError, redact_tool_payload_for_read
 from .usage import audit_csv, normalize_usage_range, summarize_usage, usage_csv
 from .workflow_interface import cross_check_against_graph, validate_interface
@@ -54,11 +57,13 @@ from .workflows import (
     WorkflowNotRunnable,
     WorkflowRunner,
     WorkflowTriggerService,
+    WorkflowWorkerGateRequired,
     _string_list,
     _worker_matches_role,
     approval_webhook_url,
     next_fire_at_for_trigger,
     validate_gate_approvers,
+    validate_gate_required_pins,
     validate_workflow_graph,
     workflow_graph_warnings,
     validate_workflow_default_reply,
@@ -411,9 +416,12 @@ class AtlasHandler(BaseHTTPRequestHandler):
             # 409 with {"error": "workflow_not_runnable", "reason": ..., "status": ...}.
             self._close_if_request_body_unread()
             self._json(exc.payload, HTTPStatus.CONFLICT)
-        except InvalidGateApprovers as exc:
+        except (InvalidGateApprovers, WorkflowWorkerGateRequired) as exc:
             self._close_if_request_body_unread()
             self._json(exc.payload, HTTPStatus.BAD_REQUEST)
+        except WorkerGateRequired as exc:
+            self._close_if_request_body_unread()
+            self._json(exc.payload, HTTPStatus.FORBIDDEN)
         except ApprovalNotEligible:
             self._close_if_request_body_unread()
             self._json({"error": "approval_not_eligible"}, HTTPStatus.FORBIDDEN)
@@ -655,6 +663,24 @@ class AtlasHandler(BaseHTTPRequestHandler):
             self._json({"worker": _public_worker(runtime.jobs.poll_worker(parts[2]))})
             return
 
+        if len(parts) == 4 and parts[:2] == ["api", "workers"] and parts[3] == "gate-required" and method == "POST":
+            worker_id = parts[2]
+            if runtime.db.get_worker(worker_id) is None:
+                raise FileNotFoundError()
+            try:
+                body = self._read_json(reject_duplicate_keys=True)
+            except (ValueError, RecursionError):
+                body = {}
+            if body.keys() != {"gate_required"} or not isinstance(body["gate_required"], bool):
+                self._close_if_request_body_unread()
+                self._json({"error": "invalid_gate_required"}, HTTPStatus.BAD_REQUEST)
+                return
+            updated = runtime.db.set_worker_gate_required(worker_id, body["gate_required"])
+            if updated is None:
+                raise FileNotFoundError()
+            self._json({"worker": _public_worker(updated)})
+            return
+
         if len(parts) == 4 and parts[:2] == ["api", "workers"] and parts[3] == "sync-mode" and method == "POST":
             worker_id = parts[2]
             worker = runtime.db.get_worker(worker_id)
@@ -716,6 +742,10 @@ class AtlasHandler(BaseHTTPRequestHandler):
 
         if parts == ["api", "routes", "resolve"] and method == "POST":
             decision = runtime.router.resolve(self._read_json())
+            check_worker_gate_required(
+                runtime.db, decision.worker["id"], decision.workspace["id"] if decision.workspace else None,
+                source="route_preview", reserve_preview_denial=runtime.jobs._reserve_preview_denial,
+            )
             self._json(
                 {
                     "worker": _public_worker(decision.worker),
@@ -822,7 +852,7 @@ class AtlasHandler(BaseHTTPRequestHandler):
             if method == "PUT":
                 payload = self._read_json()
                 graph = payload.get("graph", workflow["graph"])
-                policy = payload.get("policy", workflow.get("policy") or {})
+                policy = payload.get("policy", workflow.get("policy"))
                 validation_payload = {"graph": graph, "policy": policy}
                 if "default_reply" in payload:
                     validation_payload["default_reply"] = payload["default_reply"]
@@ -831,7 +861,7 @@ class AtlasHandler(BaseHTTPRequestHandler):
                 status = payload.get("status", workflow["status"])
                 demotion = set(payload) <= {"status", "expected_version"} and payload.get("status") in ("draft", "disabled")
                 warnings = _validate_workflow_payload(
-                    runtime, validation_payload, gate_status=status, skip_gate_approvers=demotion,
+                    runtime, validation_payload, gate_status=status, skip_gate_approvers=demotion, skip_gate_required=True,
                 )
                 _validate_workflow_metadata(payload)
                 if "interface" not in payload:
@@ -841,7 +871,18 @@ class AtlasHandler(BaseHTTPRequestHandler):
                     stored_interface = workflow.get("interface")
                     if stored_interface is not None:
                         cross_check_against_graph(stored_interface, graph)
-                updated = runtime.db.update_workflow_definition(workflow_id, payload)
+
+                def validate_update(stored: dict[str, Any]) -> None:
+                    effective_graph = payload.get("graph", stored["graph"])
+                    effective_policy = payload.get("policy", stored["policy"])
+                    effective_status = payload.get("status", stored["status"])
+                    activating = effective_status == "active" and stored["status"] != "active"
+                    if activating or _canonical_workflow_content(effective_graph, effective_policy) != (
+                        _canonical_workflow_content(stored["graph"], stored["policy"])
+                    ):
+                        validate_gate_required_pins(runtime.db, effective_graph)
+
+                updated = runtime.db.update_workflow_definition(workflow_id, payload, validate_update=validate_update)
                 self._json({"workflow": updated, "warnings": warnings})
                 return
             if method == "DELETE":
@@ -1120,7 +1161,9 @@ class AtlasHandler(BaseHTTPRequestHandler):
             body = self._read_json()
             # Pass the payload through unchanged (missing/null -> None); fire_trigger normalizes
             # None to {} and rejects any non-object value, so [] / "" / 0 don't slip in as {}.
-            result = runtime.triggers.fire_trigger(parts[2], body.get("payload"), body.get("dedupe_key"))
+            result = runtime.triggers.fire_trigger(
+                parts[2], body.get("payload"), body.get("dedupe_key"), _identity=self.auth_identity,
+            )
             self._json(result, HTTPStatus.ACCEPTED)
             return
 
@@ -1514,7 +1557,7 @@ class AtlasHandler(BaseHTTPRequestHandler):
         self._request_body_consumed = True
         return bytes(chunks)
 
-    def _read_json(self) -> dict[str, Any]:
+    def _read_json(self, *, reject_duplicate_keys: bool = False) -> dict[str, Any]:
         if self.headers.get("Transfer-Encoding"):
             # http.server does not decode chunked request bodies. Treating one as an
             # empty JSON body would leave its bytes queued for the next keep-alive
@@ -1526,7 +1569,7 @@ class AtlasHandler(BaseHTTPRequestHandler):
             return {}
         raw = self.rfile.read(length).decode("utf-8")
         self._request_body_consumed = True
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=_json_without_duplicate_keys if reject_duplicate_keys else None)
         if not isinstance(data, dict):
             raise ValueError("JSON body must be an object")
         return data
@@ -1705,10 +1748,18 @@ def run_server(config: Config) -> None:
         print("Atlas stopped.")
 
 
+def _json_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
 def _public_worker(worker: dict[str, Any]) -> dict[str, Any]:
     public = dict(worker)
     token = public.pop("token", None)
     public["token_set"] = bool(token)
+    public["gate_required"] = bool(public.get("gate_required"))
     return public
 
 
@@ -1752,9 +1803,13 @@ def _with_graph_warnings(workflow: dict[str, Any]) -> dict[str, Any]:
     return {**workflow, "warnings": workflow_graph_warnings(workflow.get("graph") or {})}
 
 
+def _canonical_workflow_content(graph: Any, policy: Any) -> str:
+    return json.dumps([graph, {} if policy is None else policy], sort_keys=True, separators=(",", ":"))
+
+
 def _validate_workflow_payload(
     runtime: AtlasRuntime, payload: dict[str, Any], require_name: bool = False, *,
-    gate_status: str = "active", skip_gate_approvers: bool = False,
+    gate_status: str = "active", skip_gate_approvers: bool = False, skip_gate_required: bool = False,
 ) -> list[str]:
     if require_name and (not isinstance(payload.get("name"), str) or not payload["name"].strip()):
         # The schema requires name (minLength 1). Without this the server silently persists
@@ -1769,6 +1824,8 @@ def _validate_workflow_payload(
         active = gate_status == "active"
         validate_gate_approvers(graph["nodes"], runtime.db.list_users(), require_known=active, require_active=active)
     validate_workflow_references(runtime.db, graph, policy)
+    if not skip_gate_required:
+        validate_gate_required_pins(runtime.db, graph)
     _validate_workflow_policy(policy)
     _validate_workflow_draft_triggers(payload.get("triggers") or [])
     if "default_reply" in payload:
@@ -2111,8 +2168,13 @@ def _run_workflow_builder(runtime: AtlasRuntime, prompt: str) -> dict[str, Any]:
     worker = _workflow_builder_worker(runtime.db.list_workers())
     if not worker:
         raise ValueError("No workflow_builder worker configured; add a worker with role or tag workflow_builder")
-    job = runtime.jobs.submit({"worker_id": worker["id"], "prompt": prompt})
-    result = runtime.workflows._wait_for_job(job["id"])
+    job = runtime.jobs.submit({"worker_id": worker["id"], "prompt": prompt}, gate_source="builder")
+    try:
+        result = runtime.workflows._wait_for_job(job["id"])
+    finally:
+        denial = runtime.jobs.take_job_gate_denial(job["id"])
+    if denial is not None:
+        raise denial
     if result["state"] != "succeeded":
         raise ValueError(f"workflow_builder job failed: {result.get('error') or result['state']}")
     return _json_from_text(result.get("assistant_text") or "")
@@ -2154,6 +2216,11 @@ def _builder_context(runtime: AtlasRuntime) -> dict[str, Any]:
     return {
         "workers": [_public_worker(worker) for worker in workers],
         "workspaces": runtime.db.list_workspaces(),
+        "gate_required_rules": [
+            "A node targeting a worker with gate_required: true, including through a workspace, cannot be the start node.",
+            "It must have at least one incoming edge and every incoming edge must come from a human_gate with valid approvers and exclude_requester: true, or it must have exactly one incoming edge from an all join.",
+            "The guarding all join cannot be the start node and must have at least one incoming edge, all from qualifying human gates.",
+        ],
         "available_roles": available_roles,
         "atlas_deciding_roles": sorted(APPROVAL_DECIDER_ROLES),
         # The keys of node_types / condition_types below must equal WORKFLOW_NODE_TYPES /

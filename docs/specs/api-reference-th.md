@@ -171,6 +171,7 @@ Error ทุกประเภทเป็น JSON รูปแบบเดี�
 | DELETE | `/api/workers/{worker_id}` | ลบ worker และ workspace ที่ผูก (admin) |
 | POST | `/api/workers/{worker_id}/poll` | poll worker หนึ่งตัว |
 | POST | `/api/workers/{worker_id}/sync-mode` | ตั้งโหมด sync trust (admin); การเปิด `tunnel`/`forward_auth` จะ probe sync ก่อนบันทึก — ถ้า probe ล้มเหลวคืน 400 และคงโหมดเดิม; บันทึก audit (`worker.sync_mode_changed`) |
+| POST | `/api/workers/{worker_id}/gate-required` | ตั้งข้อกำหนดให้ worker ผ่าน gate (admin) และบันทึกการเปลี่ยนแปลงใน audit chain |
 | GET | `/api/workspaces` | รายการ workspace |
 | POST | `/api/workspaces` | create/upsert workspace |
 | GET | `/api/workspaces/{workspace_id}` | workspace หนึ่งตัว |
@@ -294,7 +295,7 @@ curl -sS -X POST "$BASE_URL/api/workers" \
 token จริง:
 
 ```json
-{"worker":{"id":"wrk_xxx","name":"Reporter","token_set":true,"status":"unknown"}}
+{"worker":{"id":"wrk_xxx","name":"Reporter","token_set":true,"gate_required":false,"status":"unknown"}}
 ```
 
 การ Save ผ่าน API ไม่ poll อัตโนมัติ เรียกต่อ:
@@ -304,6 +305,43 @@ curl -sS -X POST "$BASE_URL/api/workers/wrk_xxx/poll"
 ```
 
 Poll ตอบ 200 แม้ worker offline โดย worker จะมี `status: "offline"` และ `last_error`
+
+### Worker ที่ต้องผ่าน gate
+
+Worker ที่ส่งกลับผ่าน API มี `gate_required` เป็น boolean เสมอ รายการใหม่และรายการเดิม
+ที่ผ่าน migration มีค่าเริ่มต้นเป็น `false` ผู้ดูแลที่มีสิทธิ์ admin ตั้งค่าผ่าน
+`POST /api/workers/{worker_id}/gate-required` ด้วย body ที่มีเพียง
+`{"gate_required":true}` หรือ `{"gate_required":false}` การ upsert และ poll
+คงค่าที่กำหนดผ่าน route นี้ เมื่อสำเร็จระบบคืน HTTP 200 `{worker}`
+การตรวจการยืนยันตัวตนและสิทธิ์ยังคงคืน HTTP 401/403 ตามเดิม หลังผ่านการตรวจสิทธิ์
+Atlas ค้นหา worker ก่อนตรวจ body หากไม่พบ ID ระบบคืน HTTP 404
+`{"error":"not found"}` หาก JSON ผิดรูปแบบ ฟิลด์ขาด เกิน หรือซ้ำ หรือค่าไม่ใช่
+boolean ระบบคืน HTTP 400 `{"error":"invalid_gate_required"}` การส่งค่าเดิม
+ไม่เปลี่ยน timestamp และไม่เพิ่ม audit record
+
+HTTP 403 `{"error":"worker_gate_required","worker_id":"wrk_xxx"}` ระบุ worker
+ที่ระบบปฏิเสธ พบได้จาก `POST /api/jobs` ที่ผ่านการตรวจคำขอ เมื่อเป็นปลายทางที่ได้รับเลือกหรือปลายทาง
+handoff ที่ทราบแล้ว จาก `POST /api/routes/resolve` เมื่อเป็นปลายทางที่ preview
+เลือก และจาก route ต่อไปนี้เมื่อจำเป็นต้องเรียก builder ที่ได้รับเลือก
+
+- `POST /api/workflows/draft`
+- `POST /api/workflows/{workflow_id}/suggest-triggers`
+- `POST /api/workflows/{workflow_id}/explain`
+- `POST /api/workflows/suggest-workers`
+- `POST /api/workflows/{workflow_id}/repair`
+
+เมื่อระบบปฏิเสธการเรียก builder คำขอจะสิ้นสุดลง รวมถึงกรณีที่เปิด flag หลัง submit
+แต่ก่อนอนุญาตให้ส่งคำขอออก เส้นทางที่ให้ผลภายใน Atlas โดยไม่เรียก builder ยังให้ผลได้ตามเดิม
+
+เมื่อปฏิเสธงานเบื้องหลัง ระบบบันทึก `worker_gate_required` ในฟิลด์ error เดิมของ
+workflow node, job หรือ handoff ตามกรณี หาก guard ใน snapshot ผ่านเกณฑ์
+แต่ระบบพบ attempt ก่อนหน้าในรอบการเข้า node เดิม จะใช้
+`worker_gate_required_recovery_replay` ครอบคลุมการ resume
+ตามปกติหลัง attempt ล้มเหลวหรือหมดเวลาขณะที่ run อยู่ในสถานะ paused แม้ Atlas
+จะไม่ได้เริ่มระบบใหม่ การเริ่มและ resume run ยังคงใช้ response รูปแบบเดิมของ HTTP 202
+และการดำเนินงานที่ถูกขัดจังหวะซ้ำยังต้องได้รับอนุญาตอย่างชัดแจ้ง การปฏิเสธ handoff
+ภายหลังไม่เปลี่ยนผลสุดท้ายของ parent job ดู
+[Worker ที่ต้องผ่าน gate](../concepts-th.md#17-worker-ที่ต้องผ่าน-gate)
 
 ### สร้างหรือแก้ Workspace
 
@@ -595,6 +633,32 @@ Pack import กำหนดให้ต้องพบทุกบัญชี �
 หรือไม่ได้ระบุ status การทำ PUT ที่เปลี่ยนเฉพาะสถานะเป็น `draft` หรือ `disabled`
 จะข้ามการตรวจ selector และเก็บ graph เดิม การแก้ graph ตรวจตามสถานะที่ได้หลังอัปเดต
 
+### การตรวจปลายทางที่ระบุสำหรับ worker ที่ต้องผ่าน gate
+
+worker node หรือ manager node ที่ระบุปลายทางเป็น worker ที่เปิด flag ไม่ว่าโดยตรง
+หรือผ่าน workspace ของ worker นั้น ต้องมี guard ที่ผ่านเกณฑ์ หากไม่ผ่าน ระบบคืน
+HTTP 400 พร้อม
+`{"error":"workflow_worker_gate_required","worker_id":"wrk_xxx","node_key":"send","reason":"invalid_predecessor"}`
+ใช้กับ `POST /api/workflows`, `PUT /api/workflows/{workflow_id}`,
+`POST /api/workflows/{workflow_id}/validate`, `POST /api/packs/import`
+และผลสุดท้ายของ draft หรือ repair ที่ไม่ผ่านการตรวจ draft อาจใช้โอกาสแก้ไขเดิม
+หนึ่งครั้ง ส่วน repair อาจให้ builder ที่ได้รับอนุญาตแก้ graph หาก selector ของ
+ผู้อนุมัติผิดรูปแบบ ระบบยังคงใช้ `invalid_gate_approvers`
+
+| `reason` | เงื่อนไข |
+| --- | --- |
+| `node_is_start` | node ที่ได้รับการป้องกันเป็นจุดเริ่มต้นของ graph |
+| `missing_incoming_edges` | node ที่ได้รับการป้องกันไม่มี edge ขาเข้า |
+| `invalid_predecessor` | edge ขาเข้าไม่เป็นไปตามกฎของ gate โดยตรงหรือ `all` join เพียงตัวเดียว |
+| `guard_join_is_start` | join ที่ทำหน้าที่ guard เป็นจุดเริ่มต้นของ graph |
+| `guard_join_missing_incoming_edges` | join ที่ทำหน้าที่ guard ไม่มี edge ขาเข้า |
+| `guard_gate_requires_approvers_and_exclusion` | gate ที่ทำหน้าที่ guard ขาด `approvers` ที่ถูกต้องพร้อม `exclude_requester: true` |
+
+หาก graph และ policy ที่มีผลหลัง PUT เหมือนเดิม ระบบจะข้ามการตรวจปลายทางนี้
+ยกเว้นกรณีเปลี่ยนสถานะเป็น `active` การละ graph หรือ policy จะใช้ค่าที่บันทึกไว้
+ระบบถือว่า policy ที่เป็น null ทั้งชุดเท่ากับ `{}` และไม่พิจารณาลำดับคีย์หรือ whitespace
+แต่ยังพิจารณาลำดับสมาชิกใน array และการมีหรือไม่มีคีย์ที่ซ้อนอยู่
+
 ### Workflow status คือ execution policy
 
 `status` รับได้เฉพาะ `draft`, `active`, `disabled` (ตอนสร้าง ถ้าไม่ส่งหรือส่ง `null`
@@ -631,10 +695,9 @@ save ที่มีคนแก้แทรกจะได้ `409` เพื�
 
 ### Input/output interface (v1)
 
-`interface` เป็น optional และ nullable — ดู
-[ADR 0002](adr/0002-workflow-interface-contract.md) สำหรับ contract แบบเต็ม และ
+`interface` เป็น optional และ nullable ดูสัญญาฉบับเต็มใน
+[ADR 0002](../adr/0002-workflow-interface-contract.md) และดูรูปแบบที่แน่นอนใน
 [Workflow Definition Schema](workflow-definition.schema.json) (`$defs.workflowInterface`)
-สำหรับรูปแบบที่แน่นอน:
 
 ```json
 {
@@ -904,6 +967,9 @@ Atlas เริ่มใหม่ run ที่ pause ไว้จะเปล�
 แถวของ cancel ระบุ ID ของ approval ที่ค้างและถูกยกเลิกโดยคำขอนั้นใน `details.cancelled_approval_ids`
 เมื่อ cancel run ระบบจะขอยกเลิก job ที่ยังทำงานอยู่และเชื่อมกับ attempt ที่ถูกขัดจังหวะด้วย
 การอนุญาตให้ retry ระหว่าง recovery ยังคงใช้ `workflow.recovery_retry_authorized`
+ปลายทางที่ต้องผ่าน gate ยังปฏิเสธการดำเนินการซ้ำในรอบที่มี attempt ก่อนหน้า รวมถึง
+เมื่อ resume ตามปกติหลังล้มเหลวระหว่าง pause ดู
+[Worker ที่ต้องผ่าน gate](../concepts-th.md#17-worker-ที่ต้องผ่าน-gate)
 
 ## 9. Artifacts และ Files
 
@@ -1018,10 +1084,11 @@ Approve และ choose คืน HTTP 202 ส่วน reject คืน HTTP 2
 เมื่อเข้า restricted gate ระบบบันทึก account ID ที่มีสิทธิ์สำหรับครั้งนั้นจากผลรวมของบัญชี
 active ที่มีสิทธิ์ตัดสินและตรงกับ username หรือ role ใน graph snapshot ของ run
 ระบบข้ามชื่อที่ไม่ตรงกับบัญชีที่ active และมีสิทธิ์ตัดสินแล้ว เมื่อ `exclude_requester: true`
-ระบบบันทึกและตัดบัญชีผู้ขอเริ่ม run โดยตรงออก แม้บัญชีดังกล่าวไม่ตรงกับ selector
-การเริ่มโดยตรงด้วยบัญชีจริงครอบคลุม relay service account และการ hold หรือ resume
-ยังใช้ผู้ขอเดิม การเริ่มโดยไม่มี account ID การเริ่มจากระบบภายใน run ก่อน G1
-ที่ไม่มีข้อมูลผู้ขอ และ run ที่เริ่มจาก trigger ไม่มีบัญชีที่ต้องตัดออก
+ระบบบันทึกและตัดบัญชีผู้ขอเริ่ม run ออก แม้บัญชีดังกล่าวไม่ตรงกับ selector
+การเริ่มโดยตรงและการสั่ง fire trigger ผ่าน API ใช้บัญชีที่ยืนยันตัวตน ซึ่งอาจเป็น
+relay service account การ hold หรือ resume ยังคงใช้ผู้ขอเดิม กรณีที่เริ่มโดยไม่มี
+account ID เริ่มจาก scheduler หรือระบบภายในของ Atlas หรือเป็น run ก่อน G1
+ที่ไม่มีข้อมูลผู้ขอ จะไม่มีบัญชีที่ต้องตัดออก
 การ insert ซ้ำใช้ snapshot ทั้งสองชุดเดิม เมื่อเข้า gate ครั้งใหม่จึงสร้าง snapshot ใหม่
 
 การตัดสิน restricted approval ในฐานะสมาชิกต้องใช้ account ID ที่บันทึกไว้ โดยบัญชีต้อง
@@ -1122,8 +1189,14 @@ Run object ที่ API ส่งกลับสำหรับ run ใหม�
 รวมถึง run ที่ซ้อนอยู่ในผล fire การควบคุม run และการตัดสิน approval ส่วน run
 ที่เริ่มโดยตรงและ run เก่าที่ไม่มีข้อมูลที่มาจะไม่มีฟิลด์ `trigger`
 ผู้มีสิทธิ์ `read` อ่านข้อมูลนี้ได้ ระบบเก็บแยกจาก business input, worker payloads
-และ completion webhooks สำหรับการตัดผู้ขอออก ระบบระบุผู้ขอของ run จาก trigger
-ภายในเป็น `system:trigger` เสมอ โดยไม่ขึ้นกับผู้สร้างหรือผู้สั่ง fire
+และ completion webhooks ตาม
+[มติข้อ 12 ใน ADR 0004](../adr/0004-gate-required-workers.md#owner-decisions-2026-12-01)
+run ที่เริ่มจาก `POST /api/workflow-triggers/{trigger_id}/fire` ใช้ตัวตนของผู้สั่ง fire
+เป็นผู้ขอภายในสำหรับ trigger ทุกชนิดที่ route รองรับ รวมถึง trigger ที่นำเข้าจาก pack
+Atlas ใช้ account ID หรือใช้ `system:local` / `system:legacy` สำหรับผู้เรียกที่ไม่มี
+account ID บัญชีผู้สั่ง fire ไม่มีสิทธิ์ตัดสินหรือ override gate ที่กำหนด
+`exclude_requester: true` ส่วน scheduler และ internal event ของ Atlas ใช้
+`system:trigger` จึงไม่มีบัญชีที่ต้องตัดออก ข้อมูลผู้สร้าง trigger ใช้ยืนยันที่มาเท่านั้น
 
 ## 12. Audit
 
@@ -1143,6 +1216,22 @@ Approval audit ใช้ approval ID เป็นคีย์ ระบบบั
 ระบบบันทึก `approval.decision_denied` ด้วยฟิลด์ระบุรายการเดียวกันโดยละเหตุผล
 กรณีเหตุผลไม่ถูกต้องเพิ่ม `error: "invalid_override_reason"` ค่า `decision`
 ของการพยายามตัดสินหรือผลที่บันทึกคือ `approved`, `rejected` หรือ `chosen`
+
+Audit ของข้อกำหนด gate อ้างอิง worker ID
+
+- `worker.gate_required_changed` บันทึก `{old,new}` เป็น boolean ในธุรกรรมเดียวกับการเปลี่ยน flag
+- `worker.gate_required_denied` บันทึก `source` เป็น `job`, `route_preview`,
+  `workflow`, `handoff` หรือ `builder` พร้อม `run_id` และ `node_key` หากมี
+  การปฏิเสธการดำเนินการซ้ำเพิ่ม `reason: "recovery_replay"`, `prior_attempt_ids`
+  และ `prior_job_ids` เมื่อทราบค่า Atlas ระบุผู้กระทำจากบริบทของคำขอหรือบริบทที่สืบทอดมา
+- `worker.delete` บันทึกค่า boolean เดิมใน `{gate_required}` รวมถึงค่า `false`
+  ในธุรกรรมเดียวกับการลบ โดยยังคงข้อจำกัดเรื่องประวัติ job
+
+ระบบบันทึก audit ทุกครั้งที่ปฏิเสธด้วยข้อกำหนด gate นอกเหนือจาก preview
+preview ที่ถูกปฏิเสธจะคืน HTTP 403 ทุกครั้ง ส่วน audit บันทึกไม่เกินหนึ่งครั้ง
+ต่อ worker ต่อ 60 วินาที โดยนับรวมผู้เรียกทุกราย Atlas ใช้ตารางภายใน process
+ที่เก็บรายการที่ยังไม่หมดอายุได้สูงสุด 1,024 รายการ ลบเฉพาะรายการที่หมดอายุ
+และงดเพิ่มรายการใหม่เมื่อตารางเต็ม การเริ่มระบบใหม่จะเริ่มนับช่วงเวลาใหม่
 
 สำหรับส่งมอบงาน compliance ใช้ `from`/`to` (วันที่หรือ timestamp แบบ ISO 8601,
 รวมค่าขอบช่วง) เพื่อจำกัดช่วงเวลา และ `format=csv` เพื่อ export เป็น CSV — กติกา
@@ -1441,7 +1530,7 @@ run completion รุ่น 1 อนุญาตให้เพิ่มฟิ�
 
 ## 15. OpenAPI 3.1
 
-[openapi.yaml](openapi.yaml) ระบุ 64 paths และ 84 operations พร้อม security schemes,
+[openapi.yaml](openapi.yaml) ระบุ 65 paths และ 85 operations พร้อม security schemes,
 parameters, request bodies, response wrappers และ schema references ใช้กับ Swagger UI,
 Redoc, code generator หรือ contract tests ได้
 

@@ -149,6 +149,15 @@ Manual, webhook, scheduled and internal trigger starts all use
 keeps its original requester on resume. G2 audit actors remain the actors of
 the actual operations.
 
+> **Amended by [ADR 0004](0004-gate-required-workers.md#use-the-firing-account-as-the-requester-of-an-api-trigger-fire)
+> (owner decision 12, 2026-12-01).** A run started through
+> `POST /api/workflow-triggers/{trigger_id}/fire` uses the firing identity as its
+> requester, under the direct-start rule above. Only scheduler ticks and internal
+> event fires keep `system:trigger`. The creator receipt is unchanged and is never
+> used for exclusion. This supersedes the trigger sentences in this section, the
+> rejected alternative "Attribute a manual trigger fire to the caller", and the
+> "use the firing … user for exclusion" mutation in the check table.
+
 Record the creating account ID and its username at trigger creation, including
 authenticated pack imports. Store SQL NULL for both fields for ID-less
 `local`, `legacy` and other caller-free creation. Later trigger edits, account
@@ -617,6 +626,7 @@ Existing run-control and policy-only approval behavior is preserved.
   so assignment survives directory edits and restarts. Recheck current permission and account status.
 - **Attribute a manual trigger fire to the caller.** Use `system:trigger` consistently
   for trigger starts and retain the caller on the existing audit entries.
+  *Reversed for API fires by ADR 0004 owner decision 12 (2026-12-01).*
 - **Fail or auto-decide on an empty eligible set.** Keep the gate pending and signal
   that it is unstaffed so an authorized admin can override or an authorized caller can cancel the run.
 - **Treat a structurally invalid stored `approvers` value as absent.** Park

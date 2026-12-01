@@ -26,6 +26,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Gate-required workers** (plan stage G4, [ADR 0004](docs/adr/0004-gate-required-workers.md)):
+  an admin can mark a worker registry entry with
+  `POST /api/workers/{worker_id}/gate-required` (`{"gate_required": true|false}`, audited as
+  `worker.gate_required_changed`). Atlas then pushes workflow files and dispatches jobs to that
+  worker only for a workflow node whose immediate predecessors are human gates with `approvers`
+  and `exclude_requester: true` (or one `all` join fed only by such gates), checked against the
+  run's own snapshot before file push, at submit and again just before the outbound request.
+  Ad-hoc jobs, route previews, handoffs and the AI workflow builder to a marked worker get
+  `403 worker_gate_required`; definitions, packs and AI drafts with an unguarded pin get
+  `400 workflow_worker_gate_required` with a stable `reason`. A visit that already reached the
+  worker cannot be sent again under the same approval — after a restart or after a failure while
+  the run was paused (`worker_gate_required_recovery_replay`). Every refusal is audited
+  (`worker.gate_required_denied`); route-preview refusals are audited at most once per worker per
+  60 seconds. Every Worker response now includes `gate_required` (boolean); worker deletion
+  records the previous flag. Schema migration 020. Unmarked workers behave as before.
+- **Behaviour change (owner decision, ADR 0004 decision 12, amends ADR 0003):** a run started
+  through `POST /api/workflow-triggers/{trigger_id}/fire` now has the firing account as its
+  requester, so `exclude_requester: true` excludes whoever fired it. Scheduled and internal
+  event fires keep `system:trigger`.
 - **Gate approvers** (plan stage G1, [ADR 0003](docs/adr/0003-human-gate-approvers.md)): a
   `human_gate` can carry `approvers` (`users`, `roles`, `exclude_requester`). Atlas stores the
   eligible accounts with each approval when the gate opens, and only those accounts — with

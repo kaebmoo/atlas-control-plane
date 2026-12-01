@@ -57,7 +57,14 @@ explicitly names the worker as the enforcer.
 - **Assigned gate approvers (GM-17, `enforced-atlas`).** A configured gate saves eligible account
   IDs per visit and checks current account status and decision permission. An out-of-set admin must
   opt in to override and give a reason. An excluded requester cannot override. Legacy approvals follow
-  role permissions. This security guarantee assumes the loopback bypass is off.
+  role permissions. An API trigger fire uses the firing account for requester exclusion. Scheduler
+  and internal-event starts exclude nobody. This security guarantee assumes the loopback bypass is off.
+- **Gate-required workers (GM-18, `enforced-atlas`).** For marked worker entries, Atlas admits
+  workflow file pushes and job dispatch only after a qualifying G1 human gate release via direct
+  gate predecessors or one gate-fed `all` join. Atlas checks at pre-push, submit and outbound
+  admission, including on resume and recovery. It refuses replay of a visit with a prior attempt,
+  including after a paused failure without a restart. This scope covers Atlas-mediated operations
+  to marked entries. [Gate-required workers](concepts-en.md#17-gate-required-workers)
 - **Silo architecture check (GM-22).** The repository gate enforces the absence of `tenant_id` in Atlas
   core Python source. Tenant deployment separation is an operator responsibility (GM-13).
 - **Bring Your Own Key (BYOK) helper (GM-23).** The helper writes a model key to a worker environment
@@ -80,12 +87,13 @@ explicitly names the worker as the enforcer.
 - **Restart recovery (GM-28).** Worker and manager nodes interrupted during an Atlas restart
   require explicit authorization before retry, including when the run was paused. Atlas commits
   node outcomes, events, edges, and resulting queue and counter updates together. Plain resume continues from
-  the saved queue. An authorized retry creates a new job, and the original job may already
+  the saved queue. An allowed retry creates a new job, and the original job may already
   have caused remote side effects.
-  With stop-on-first-failure, plain resume retries any visit that was recorded as failed while paused.
-  This includes a failed job, rejected output or manager decision from a successful job, and a job
-  wait timeout where Atlas only requested best-effort cancellation. Continue-on-failure records
-  the failure and advances the queue. If a checkpoint write fails, Atlas tries to fail the run even if it was paused.
+  With stop-on-first-failure, plain resume retries a visit to an unmarked target that was recorded
+  as failed while paused. This includes a failed job, rejected output or manager decision from a
+  successful job, and a job wait timeout where Atlas only requested best-effort cancellation.
+  Continue-on-failure records the failure and advances the queue. If a checkpoint write fails,
+  Atlas tries to fail the run even if it was paused.
 
 ## 3. What is not guaranteed
 
@@ -98,8 +106,10 @@ explicitly names the worker as the enforcer.
     triggers a limit or when login issues a session.
   - Checked attribution covers representative authenticated writes. The legacy token actor and the local
     actor used by the loopback bypass and background work do not identify an individual. The actor claim
-    excludes handoff, manager and file events, trigger internal errors, and other delivery outcomes.
-    Worker callback rejection auditing is throttled, and unknown job IDs produce no audit row.
+    excludes general handoff events, manager and file events, trigger internal errors, and other
+    delivery outcomes. Gate-required preview refusal audits are bounded, and a same-value flag
+    setter adds no audit row. Worker callback rejection auditing is throttled, and unknown job IDs
+    produce no audit row.
     Command-line BYOK injection and artifact purge are outside this API coverage. Atlas provides neither
     independent identity attestation nor a guarantee that every action and its audit write are atomic.
 - **Signing every usage export and pack (GM-09).** Ordinary JSON and CSV usage exports are unsigned.
@@ -120,9 +130,6 @@ explicitly names the worker as the enforcer.
 - **Human approval of individual tool calls (GM-16).** The thClaws HTTP agent uses automatic approval.
   Atlas gates apply between workflow nodes. Dedicated least-privilege packages reduce exposure, with no
   remote per-tool approval protocol.
-- **Mandatory gates for privileged workers (GM-18).** A workflow without a gate, an ad-hoc job, or a
-  handoff can reach such a worker. A gate can protect a path in a specific graph. A dispatch-wide
-  requirement is future work.
 - **Gate expiry or automatic escalation of a decision (GM-19).** A gate can wait indefinitely. Configured
   reminders (GM-27) can prompt an operator to act. They do not expire, decide, or reassign a gate.
 - **Host failover (GM-20).** Atlas runs as a single process with local SQLite. The deployment must

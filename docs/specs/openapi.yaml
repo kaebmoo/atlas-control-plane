@@ -335,6 +335,7 @@ paths:
       tags: [Workers]
       operationId: deleteWorker
       summary: Delete a worker and cascade its workspaces
+      description: A successful deletion records the prior boolean gate_required in the worker.delete audit detail.
       responses:
         '200': {$ref: '#/components/responses/Deleted'}
         default: {$ref: '#/components/responses/Error'}
@@ -382,6 +383,74 @@ paths:
                 type: object
                 properties:
                   worker: {$ref: '#/components/schemas/Worker'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /api/workers/{worker_id}/gate-required:
+    parameters:
+      - {$ref: '#/components/parameters/WorkerId'}
+    post:
+      tags: [Workers]
+      operationId: setWorkerGateRequired
+      summary: Set a worker's gate requirement (admin)
+      description: >-
+        Looks up the worker after authorization and before validating the body.
+        A changed value is audited as worker.gate_required_changed with old and new booleans.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [gate_required]
+              properties:
+                gate_required: {type: boolean}
+      responses:
+        '200':
+          description: Worker with its current gate requirement
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [worker]
+                properties:
+                  worker: {$ref: '#/components/schemas/Worker'}
+        '400':
+          description: Missing, extra, duplicate, or invalid field, or malformed body
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: {const: invalid_gate_required}
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: {const: unauthorized}
+        '403':
+          description: Caller lacks admin permission
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: {const: forbidden}
+        '404':
+          description: Worker not found
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: {const: 'not found'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/workspaces:
@@ -498,6 +567,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/RouteResponse'}
+        '403': {$ref: '#/components/responses/WorkerGateForbidden'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/jobs:
@@ -537,6 +607,7 @@ paths:
                 type: object
                 properties:
                   job: {$ref: '#/components/schemas/Job'}
+        '403': {$ref: '#/components/responses/WorkerGateForbidden'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/jobs/{job_id}:
@@ -895,6 +966,7 @@ paths:
                   draft:
                     $ref: './workflow-ai-draft.schema.json'
         '400': {$ref: '#/components/responses/WorkflowAuthoringError'}
+        '403': {$ref: '#/components/responses/WorkerGateForbidden'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/workflows/suggest-workers:
@@ -925,6 +997,7 @@ paths:
                   suggestions:
                     type: array
                     items: {$ref: '#/components/schemas/WorkerSuggestion'}
+        '403': {$ref: '#/components/responses/WorkerGateForbidden'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/workflows/{workflow_id}:
@@ -1046,6 +1119,7 @@ paths:
                 type: object
                 properties:
                   explanation: {type: string}
+        '403': {$ref: '#/components/responses/WorkerGateForbidden'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/workflows/{workflow_id}/test-approval-webhook:
@@ -1109,6 +1183,7 @@ paths:
                   draft:
                     $ref: './workflow-ai-draft.schema.json'
         '400': {$ref: '#/components/responses/WorkflowAuthoringError'}
+        '403': {$ref: '#/components/responses/WorkerGateForbidden'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/workflows/{workflow_id}/suggest-triggers:
@@ -1136,6 +1211,7 @@ paths:
                   triggers:
                     type: array
                     items: {$ref: '#/components/schemas/TriggerDraft'}
+        '403': {$ref: '#/components/responses/WorkerGateForbidden'}
         default: {$ref: '#/components/responses/Error'}
 
   /api/workflow-runs:
@@ -1383,6 +1459,8 @@ paths:
         on Atlas restart. Resuming from `recovery_required` requires `retry_interrupted: true`.
         A plain resume in that state returns 400 with the error
         "workflow run requires explicit retry_interrupted authorization".
+        Replay of a previously attempted visit to a gate-required target fails at
+        admission, including after a paused failure without a restart.
         Atlas saves successful node outcomes and their queue advances together.
         An ordinary resume is audited as `workflow_run.resumed`.
       requestBody:
@@ -1720,6 +1798,10 @@ paths:
       operationId: fireWorkflowTrigger
       summary: Fire manual, schedule, or webhook trigger
       description: >-
+        A run started by this API uses the firing identity for requester exclusion.
+        Scheduler and internal-event starts use system:trigger. The trigger creator
+        receipt records creation-time provenance.
+
         When the target workflow has an interface (docs/adr/0002), an object payload
         that fails _meta/business-schema validation still returns 202: the trigger
         event is recorded with state=failed and a path-aware error, run is null, and no
@@ -2051,13 +2133,33 @@ components:
             properties:
               run: {$ref: '#/components/schemas/WorkflowRun'}
     WorkflowAuthoringError:
-      description: Invalid workflow input, including human_gate.approvers selectors
+      description: Invalid workflow input, including gate approver selectors or a flagged worker pin without a qualifying guard
       content:
         application/json:
           schema:
-            anyOf:
+            oneOf:
               - {$ref: '#/components/schemas/InvalidGateApprovers'}
-              - {$ref: '#/components/schemas/Error'}
+              - {$ref: '#/components/schemas/WorkflowWorkerGateRequired'}
+              - allOf:
+                  - {$ref: '#/components/schemas/Error'}
+                  - properties:
+                      error:
+                        not: {enum: [invalid_gate_approvers, workflow_worker_gate_required]}
+    WorkerGateForbidden:
+      description: Caller lacks route permission (forbidden), or admission of a gate-required worker was refused (worker_gate_required).
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - type: object
+                required: [error]
+                properties:
+                  error: {const: forbidden}
+              - type: object
+                required: [error, worker_id]
+                properties:
+                  error: {const: worker_gate_required}
+                  worker_id: {type: string}
     ApprovalDecisionBadRequest:
       description: Invalid request, state, choice, or override reason
       content:
@@ -2194,7 +2296,7 @@ components:
 
     Worker:
       type: object
-      required: [id, name, base_url, status, token_set]
+      required: [id, name, base_url, status, token_set, gate_required]
       properties:
         id: {type: string}
         name: {type: string}
@@ -2203,6 +2305,7 @@ components:
         tags: {type: array, items: {type: string}}
         status: {type: string}
         token_set: {type: boolean}
+        gate_required: {type: boolean, description: 'Admin-owned registry flag. Always serialized as true or false.'}
         sync_mode: {type: string, enum: [disabled, tunnel, forward_auth], description: 'T4 operator-owned sync trust assertion; default disabled. Gates /workspace/sync/* use.'}
         last_seen_at: {type: [string, 'null'], format: date-time}
         agent_info: {type: object, additionalProperties: true, description: 'Poll-owned snapshot; may include advisory busy (bool|null) + busy_checked_at when sync_mode != disabled.'}
@@ -2563,6 +2666,22 @@ components:
         error: {const: invalid_gate_approvers}
         node_key: {type: string}
         reason: {enum: [invalid_shape, role_cannot_decide, unknown_user, inactive_user, user_cannot_decide]}
+
+    WorkflowWorkerGateRequired:
+      type: object
+      required: [error, worker_id, node_key, reason]
+      properties:
+        error: {const: workflow_worker_gate_required}
+        worker_id: {type: string}
+        node_key: {type: string}
+        reason:
+          enum:
+            - node_is_start
+            - missing_incoming_edges
+            - invalid_predecessor
+            - guard_join_is_start
+            - guard_join_missing_incoming_edges
+            - guard_gate_requires_approvers_and_exclusion
 
     WorkflowRun:
       type: object

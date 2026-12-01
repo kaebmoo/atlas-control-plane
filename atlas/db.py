@@ -14,7 +14,7 @@ import warnings
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Iterator, NamedTuple
+from typing import Any, Callable, Iterable, Iterator, NamedTuple
 
 from .auth import generate_api_token, hash_api_token, hash_password, verify_password
 
@@ -37,6 +37,7 @@ _WORKER_TOKEN_MARKER = "atlasenc:v1:"
 _AUDIT_ACTOR = contextvars.ContextVar("atlas_audit_actor", default="local")
 _AUDIT_GENESIS = "0" * 64
 _AUDIT_TEXT_FIELDS = ("action", "actor", "resource_type", "resource_id", "details", "created_at")
+GATE_REQUIRED_VISITS = "_gate_required_visits"
 
 _APPROVAL_FIELDS = (
     "id", "run_id", "workflow_node_id", "node_key", "approval_key", "label", "reason",
@@ -234,13 +235,18 @@ def row_to_dict(row: sqlite3.Row | None, fields: tuple[str, ...] | None = None) 
     return data
 
 
-def _public_workflow_run(row: sqlite3.Row | None) -> dict[str, Any] | None:
+def _public_workflow_run(row: sqlite3.Row | None, *, private: bool = False) -> dict[str, Any] | None:
     run = row_to_dict(row, _RUN_FIELDS)
-    if row is not None and run is not None and row["trigger_id"] is not None:
-        run["trigger"] = {
-            "id": row["trigger_id"], "created_by": row["trigger_created_by"],
-            "created_by_username": row["trigger_created_by_username"],
-        }
+    if row is not None and run is not None:
+        if private:
+            run["created_by"] = row["created_by"]
+        elif isinstance(run["counters"], dict):
+            run["counters"].pop(GATE_REQUIRED_VISITS, None)
+        if row["trigger_id"] is not None:
+            run["trigger"] = {
+                "id": row["trigger_id"], "created_by": row["trigger_created_by"],
+                "created_by_username": row["trigger_created_by_username"],
+            }
     return run
 
 
@@ -900,6 +906,10 @@ def _migration_019_gate_approvers(conn: sqlite3.Connection) -> None:
     _add_missing_columns(conn, "workflow_triggers", dict.fromkeys(("created_by", "created_by_username"), "TEXT"))
 
 
+def _migration_020_gate_required_workers(conn: sqlite3.Connection) -> None:
+    _add_missing_columns(conn, "workers", {"gate_required": "INTEGER NOT NULL DEFAULT 0 CHECK (gate_required IN (0, 1))"})
+
+
 MIGRATIONS: list[str | Any] = [
     SCHEMA,
     _migration_002_jobs_columns,
@@ -920,6 +930,7 @@ MIGRATIONS: list[str | Any] = [
     _migration_017_approval_sla,
     _migration_018_audit_chain,
     _migration_019_gate_approvers,
+    _migration_020_gate_required_workers,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -1486,7 +1497,10 @@ class Database:
             ).fetchall()
         return [row_to_dict(row) or {} for row in rows]
 
-    def update_workflow_definition(self, definition_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    def update_workflow_definition(
+        self, definition_id: str, payload: dict[str, Any], *,
+        validate_update: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any] | None:
         expected_version = payload.get("expected_version")
         if expected_version is not None:
             if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 1:
@@ -1517,8 +1531,9 @@ class Database:
                     fields[column] = encode_json(payload[key]) if payload[key] is not None else None
                 else:
                     fields[column] = payload[key]
-        if not fields:
+        if not fields and validate_update is None:
             return self.get_workflow_definition(definition_id)
+        has_updates = bool(fields)
         if expected_version is not None:
             # Conditional-save callers never choose a version; a successful save is
             # exactly one monotonic step from the document they loaded.
@@ -1527,7 +1542,19 @@ class Database:
         assignments = _set_clause(fields)
         with self._lock, self.connect() as conn:
             old_status = None
-            if "status" in fields:
+            if validate_update is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM workflow_definitions WHERE id = ?", (definition_id,)).fetchone()
+                stored = row_to_dict(row)
+                if stored is None:
+                    return None
+                if has_updates and expected_version is not None and stored["version"] != expected_version:
+                    raise WorkflowVersionConflict("workflow version conflict; refresh and merge before saving")
+                validate_update(stored)
+                if not has_updates:
+                    return stored
+                old_status = stored["status"]
+            elif "status" in fields:
                 # Read under the same lock as the write so the audited old→new pair is the
                 # transition that actually happened, not one interleaved with another writer.
                 row = conn.execute(
@@ -1611,10 +1638,10 @@ class Database:
         )
         return self.get_workflow_run(run_id) or {}
 
-    def get_workflow_run(self, run_id: str) -> dict[str, Any] | None:
+    def get_workflow_run(self, run_id: str, *, private: bool = False) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM workflow_runs WHERE id = ?", (run_id,)).fetchone()
-        return _public_workflow_run(row)
+        return _public_workflow_run(row, private=private)
 
     def list_workflow_runs(self, limit: int = 100, workflow_definition_id: str | None = None) -> list[dict[str, Any]]:
         if workflow_definition_id:
@@ -1648,10 +1675,9 @@ class Database:
         never leave a paused run with its in-flight evidence already marked interrupted."""
         now = now_iso()
         with self._lock, self.connect() as conn:
-            conn.execute(
-                "UPDATE workflow_runs SET state = 'recovery_required', counters = ?, error = ?, updated_at = ? WHERE id = ?",
-                (encode_json(counters), recovery["reason"], now, run_id),
-            )
+            self._update_workflow_run(conn, run_id, {
+                "state": "recovery_required", "counters": counters, "error": recovery["reason"],
+            })
             conn.executemany(
                 "UPDATE workflow_nodes SET state = 'interrupted', error = ?, updated_at = ? WHERE id = ?",
                 [(error, now, node_id) for node_id, error in node_errors.items()],
@@ -1665,7 +1691,21 @@ class Database:
         with self._lock, self.connect() as conn:
             self._update_workflow_run(conn, run_id, fields)
 
+    @staticmethod
+    def _workflow_counters_with_visits(
+        conn: sqlite3.Connection, run_id: str, counters: dict[str, Any],
+    ) -> dict[str, Any]:
+        if GATE_REQUIRED_VISITS in counters:
+            return counters
+        row = conn.execute("SELECT counters FROM workflow_runs WHERE id = ?", (run_id,)).fetchone()
+        stored = decode_json(row["counters"], {}) if row else {}
+        if isinstance(stored, dict) and GATE_REQUIRED_VISITS in stored:
+            return {**counters, GATE_REQUIRED_VISITS: stored[GATE_REQUIRED_VISITS]}
+        return counters
+
     def _update_workflow_run(self, conn: sqlite3.Connection, run_id: str, fields: dict[str, Any]) -> None:
+        if "counters" in fields:
+            fields["counters"] = self._workflow_counters_with_visits(conn, run_id, fields["counters"])
         for key in ("input", "current_nodes", "counters"):
             if key in fields:
                 fields[key] = encode_json(fields[key])
@@ -1687,17 +1727,19 @@ class Database:
           another path just moved to paused / waiting_for_human / recovery_required (nor a
           concurrent cancel), and can't double-emit run_finished / usage.
         Audited control transitions record the change and any approval cancellations atomically."""
-        for key in ("current_nodes", "counters"):
-            if key in fields:
-                fields[key] = encode_json(fields[key])
         now = now_iso()
         fields = {"state": state, **fields, "updated_at": now}
-        assignments = _set_clause(fields)
         if allowed_from is None:
             predicate, extra = "state NOT IN ('succeeded', 'failed', 'cancelled')", []
         else:
             predicate, extra = f"state IN ({', '.join('?' for _ in allowed_from)})", list(allowed_from)
         with self._lock, self.connect() as conn:
+            if "counters" in fields:
+                fields["counters"] = self._workflow_counters_with_visits(conn, run_id, fields["counters"])
+            for key in ("current_nodes", "counters"):
+                if key in fields:
+                    fields[key] = encode_json(fields[key])
+            assignments = _set_clause(fields)
             cursor = conn.execute(
                 f"UPDATE workflow_runs SET {assignments} WHERE id = ? AND {predicate}",  # nosec B608
                 list(fields.values()) + [run_id] + extra,
@@ -1729,32 +1771,69 @@ class Database:
 
     def create_workflow_node(self, payload: dict[str, Any]) -> dict[str, Any]:
         node_id = payload.get("id") or new_id("wfn")
-        now = now_iso()
         with self._lock, self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO workflow_nodes(
-                  id, run_id, node_key, state, job_id, attempt, input_artifacts,
-                  output_artifacts, error, created_at, started_at, finished_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    node_id,
-                    payload["run_id"],
-                    payload["node_key"],
-                    payload.get("state") or "queued",
-                    payload.get("job_id"),
-                    int(payload.get("attempt") or 0),
-                    encode_json(payload.get("input_artifacts") or []),
-                    encode_json(payload.get("output_artifacts") or []),
-                    payload.get("error"),
-                    now,
-                    payload.get("started_at"),
-                    payload.get("finished_at"),
-                    now,
-                ),
+            self._insert_workflow_node(conn, node_id, payload)
+        return self.get_workflow_node(node_id) or {}
+
+    @staticmethod
+    def _insert_workflow_node(conn: sqlite3.Connection, node_id: str, payload: dict[str, Any]) -> None:
+        now = now_iso()
+        conn.execute(
+            """
+            INSERT INTO workflow_nodes(
+              id, run_id, node_key, state, job_id, attempt, input_artifacts,
+              output_artifacts, error, created_at, started_at, finished_at, updated_at
             )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                node_id,
+                payload["run_id"],
+                payload["node_key"],
+                payload.get("state") or "queued",
+                payload.get("job_id"),
+                int(payload.get("attempt") or 0),
+                encode_json(payload.get("input_artifacts") or []),
+                encode_json(payload.get("output_artifacts") or []),
+                payload.get("error"),
+                now,
+                payload.get("started_at"),
+                payload.get("finished_at"),
+                now,
+            ),
+        )
+
+    def start_workflow_worker_visit(
+        self, payload: dict[str, Any], current_nodes: list[str], counters: dict[str, Any],
+    ) -> dict[str, Any]:
+        run_id, node_key = payload["run_id"], payload["node_key"]
+        node_id = new_id("wfn")
+        with self._lock, self.connect() as conn:
+            self._insert_workflow_node(conn, node_id, {**payload, "state": "running"})
+            counters = self._workflow_counters_with_visits(conn, run_id, counters)
+            visits = counters.get(GATE_REQUIRED_VISITS, {})
+            visit: dict[str, Any] | None = visits.get(node_key)
+            if visit is None:
+                visit = {"visit_id": new_id("visit"), "attempt_ids": []}
+                if GATE_REQUIRED_VISITS not in counters and payload["attempt"] > 1:
+                    # Before G4, the saved attempt number and state identify an open visit.
+                    # A continue-on-failure checkpoint consumes the visit and records failed_nodes.
+                    prior = conn.execute(
+                        "SELECT id, state FROM workflow_nodes WHERE run_id = ? AND node_key = ? AND attempt = ?"
+                        " ORDER BY rowid DESC LIMIT 1", (run_id, node_key, payload["attempt"] - 1),
+                    ).fetchone()
+                    if prior and (
+                        prior["state"] in {"running", "interrupted"}
+                        or (prior["state"] == "failed" and not any(
+                            failure["node"] == node_key for failure in counters.get("failed_nodes", [])
+                        ))
+                    ):
+                        visit["attempt_ids"].append(prior["id"])
+            visit["attempt_ids"].append(node_id)
+            self._update_workflow_run(conn, run_id, {
+                "current_nodes": current_nodes,
+                "counters": {**counters, GATE_REQUIRED_VISITS: {**visits, node_key: visit}},
+            })
         return self.get_workflow_node(node_id) or {}
 
     def get_workflow_node(self, node_id: str) -> dict[str, Any] | None:
@@ -1833,11 +1912,16 @@ class Database:
             row = conn.execute("SELECT state FROM workflow_runs WHERE id = ?", (run_id,)).fetchone()
             if not row or row["state"] in RUN_TERMINAL_STATES:
                 return False
+            if run_error is not None and row["state"] != "running":
+                # Keep the queued visit and its attempts for a paused stop-on-failure run.
+                return False
+            counters = self._workflow_counters_with_visits(conn, run_id, counters)
+            visits = counters.get(GATE_REQUIRED_VISITS, {})
+            node_key = next((key for key, visit in visits.items() if node_id in visit["attempt_ids"]), None)
+            if node_key is not None:
+                del visits[node_key]
             if run_error is None:
                 self._update_workflow_run(conn, run_id, {"current_nodes": current_nodes, "counters": counters})
-                return False
-            if row["state"] != "running":
-                # A stop-on-failure visit that failed while paused is retried on plain resume.
                 return False
             return self.finish_workflow_run(run_id, "failed", counters, run_error, conn=conn)
 
@@ -2815,6 +2899,29 @@ class Database:
             self.audit("worker.sync_mode_changed", "worker", worker_id, {"old": old, "new": mode})
         return self.get_worker(worker_id)
 
+    def set_worker_gate_required(self, worker_id: str, value: bool) -> dict[str, Any] | None:
+        if not isinstance(value, bool):
+            raise ValueError("invalid_gate_required")
+        with self._lock:
+            with self.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT gate_required FROM workers WHERE id = ?", (worker_id,)).fetchone()
+                if row is None:
+                    return None
+                old = bool(row["gate_required"])
+                if old != value:
+                    conn.execute(
+                        "UPDATE workers SET gate_required = ?, updated_at = ? WHERE id = ?",
+                        (value, now_iso(), worker_id),
+                    )
+                    self._append_audit(conn, "worker.gate_required_changed", "worker", worker_id, {"old": old, "new": value})
+            return self.get_worker(worker_id)
+
+    def worker_gate_required(self, worker_id: str) -> bool:
+        with self._lock, self.connect() as conn:
+            row = conn.execute("SELECT gate_required FROM workers WHERE id = ?", (worker_id,)).fetchone()
+            return bool(row and row["gate_required"])
+
     def _encrypt_worker_token(self, token: Any) -> str | None:
         if token is None or token == "":
             return None
@@ -2891,17 +2998,19 @@ class Database:
 
     def delete_worker(self, worker_id: str) -> bool:
         with self._lock, self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             # The jobs FK is ON DELETE CASCADE, so deleting a worker would silently destroy
             # its jobs and job_events. Job history is an audit record — block the delete when
             # any job references the worker rather than cascade it away.
             job_count = conn.execute("SELECT COUNT(*) AS n FROM jobs WHERE worker_id = ?", (worker_id,)).fetchone()["n"]
             if job_count:
                 raise ValueError(f"worker has {job_count} job(s) in history; deletion is blocked to preserve the audit trail")
-            cursor = conn.execute("DELETE FROM workers WHERE id = ?", (worker_id,))
-        deleted = cursor.rowcount > 0
-        if deleted:
-            self.audit("worker.delete", "worker", worker_id)
-        return deleted
+            row = conn.execute("SELECT gate_required FROM workers WHERE id = ?", (worker_id,)).fetchone()
+            if row is None:
+                return False
+            conn.execute("DELETE FROM workers WHERE id = ?", (worker_id,))
+            self._append_audit(conn, "worker.delete", "worker", worker_id, {"gate_required": bool(row["gate_required"])})
+            return True
 
     def delete_workspace(self, workspace_id: str) -> bool:
         with self._lock, self.connect() as conn:

@@ -28,6 +28,7 @@ literals the API accepts and the engine checks — all taken from the source cod
 14. [Usage metering](#14-usage-metering)
 15. [Fleet, packs, BYOK & health](#15-fleet-packs-byok--health)
 16. [Audit chain](#16-audit-chain)
+17. [Gate-required workers](#17-gate-required-workers)
 
 ---
 
@@ -559,8 +560,11 @@ duplicate `dedupe_key`) or `failed`.
 
 Trigger records preserve the creator's account ID and username at creation.
 New trigger-started runs carry a `trigger` receipt with that attribution.
-All trigger starts use a system requester, so no account is excluded as
-requester solely by creating or firing a trigger.
+Under [ADR 0004 decision 12](adr/0004-gate-required-workers.md#owner-decisions-2026-12-01),
+an API trigger fire uses the firing identity as requester. An authenticated
+account is therefore excluded at gates that require requester exclusion.
+The scheduler and Atlas internal-event fires use `system:trigger`, which
+excludes no account. The creator receipt records provenance only.
 
 API examples are in [Workflow Examples](workflow-examples.md).
 
@@ -585,7 +589,8 @@ choice-gate decision; the picked id is stored in `selected_choice`) |
 Omit `approvers` for legacy authorization by role. A configured gate
 resolves `users` and `roles` to active accounts with decision permission
 and saves their IDs for each visit. `exclude_requester: true` excludes
-the identified direct requester, including from admin override. Atlas
+the identified requester of a direct API start or API trigger fire, including
+from admin override. Atlas
 rechecks account activity and decision permission at decision time. An
 out-of-set active admin can override with explicit opt-in and a valid reason.
 ID-less identities can decide legacy approvals. Approver decisions and
@@ -682,3 +687,55 @@ The chain itself is unkeyed. Comparing against a previously recorded head at its
 ID detects modification, deletion or reordering of any covered row. Verification cannot
 detect truncation or rewriting of a tail that was never anchored. Off-box head recording
 is a follow-up. [Threat model](specs/threat-model.md#audit-chain-integrity)
+
+## 17. Gate-required workers
+
+An admin sets `gate_required: true` on a worker registry entry to require
+a qualifying human gate release before Atlas pushes workflow files or
+dispatches a job to that entry. Existing definitions and runs keep their
+graphs. The flag takes effect at the next admission, including in existing
+runs. Work that has passed a boundary may finish that operation.
+
+For a worker or manager node `W`, every immediate predecessor must be
+a qualifying `human_gate` (`G→W`), or `W` must have exactly one incoming
+edge from an `all` join whose immediate predecessors are all qualifying
+gates (`G1,G2→J(all)→W`). Both `W` and the guarding join must have incoming
+edges and neither can be the graph start. Atlas counts all authored edges,
+including conditional ones. A qualifying gate has valid G1 approver selectors
+under ADR 0003 and `exclude_requester: true`. A legacy gate or policy-only
+iteration approval cannot qualify. An approval or a choice that matches an
+outgoing edge can release work. An `all` join requires an arrival from each
+distinct predecessor. A rejection releases no work.
+
+Atlas checks direct worker and workspace-owner pins on definition validation.
+At runtime Atlas binds the authorization context to the resolved worker and
+workspace and checks the guard against the run's graph snapshot before file
+push, at job submit, and at outbound stream or callback admission after any
+session-lease wait. Protected admission requires a usable snapshot and the
+run's requester stamp. A file push can finish if it was admitted before
+the flag changed, even if submit later
+refuses the job. A role-based route or manager selection follows the same
+runtime rule. A marked winner is refused without falling through to another
+worker. Ad-hoc jobs, handoffs, route previews, and builder calls carry no
+workflow gate authority.
+
+At every protected admission, once the guard qualifies, Atlas checks for
+replay of the same visit. A prior attempt that reached `running` blocks
+admission, even without a job ID. This includes a pending callback or a visit
+that failed or timed out while paused and is resumed without a restart.
+A queued visit with no prior attempt may use the existing gate release,
+subject to ordinary recovery authorization. A new qualifying gate release
+can queue a new visit, including in a bounded loop. To retry protected work
+after a refusal, start a fresh guarded run. For a smoke test, use a guarded
+workflow or explicitly clear the flag through the audited admin setter.
+Clearing affects future admissions and schedules no retries.
+
+The boundary covers Atlas-mediated file pushes and job dispatch to marked
+registry entries. Direct daemon access, unmarked aliases, polling, sync
+probes, per-tool approval, worker sandboxing, and reversal of side effects
+are outside its scope. An admin may clear the flag or delete an otherwise
+deletable entry. Even with requester exclusion, scheduled and internal-event
+fires exclude no account, and a caller with `workflows.run` can add artifacts
+or files to a non-terminal run before dispatch, including after the gate
+releases. A release does not attest to what the worker receives. See
+[ADR 0004](adr/0004-gate-required-workers.md).
