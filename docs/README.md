@@ -193,11 +193,19 @@
   U0→U1→U2→U3→W (สอง repo: Atlas + flow-designer); G1/G4 ต้องรอ ADR `Accepted`,
   G3/U5 ต้องให้คนยืนยันก่อนรัน
 
+## บทความ
+
+- [ร่างบทความ KM4U เรื่อง Atlas (ไทย)](articles/km4u-atlas-control-plane-draft-th.md) —
+  ร่างบทความแนะนำ Atlas สำหรับผู้อ่านทั่วไป (ยังเป็นร่าง มีจุดที่ผู้เขียนต้องเติมในวงเล็บ `[[ ]]`)
+
 ## โครงสร้าง
 
 ```text
 docs/
 ├── README.md
+├── articles/
+│   ├── km4u-atlas-control-plane-draft-th.md
+│   └── img/
 ├── adr/
 │   ├── 0001-multi-tenancy-silo-vs-pooled.md
 │   ├── 0002-workflow-interface-contract.md
