@@ -125,7 +125,8 @@ Read FIRST, before editing, in this order:
 House rules (binding — the gate and the review will catch violations):
 - Atlas core is Python stdlib ONLY. The embedded dashboard has no framework or build
   step; this plan adds NO UI to the embedded console. Preserve its gate-marker substrings.
-- All /api/* changes are ADDITIVE: never change an existing path or response shape.
+- Keep /api/* changes additive and preserve existing paths and response shapes.
+  G1 has two owner-approved status-code exceptions, N1 and D2 in ADR 0003.
 - No tenant_id in atlas/ core. Never log, store or return tokens or model keys.
 - Schema changes: append a NEW numbered step to MIGRATIONS (atlas/db.py:783). Never edit
   a shipped step. Every step is idempotent and a legacy DB must migrate forward.
@@ -436,19 +437,84 @@ Apply the Shared Preamble. Require B1 to have landed and use the accepted
 docs/adr/0003-human-gate-approvers.md as the binding spec (plan §5 G1).
 Use its Findings from the code for anchors and its full check/mutation table.
 
+- Apply Option B for the loopback dev bypass. A valid Authorization bearer
+  selects its identity, an absent header uses local, and any present header
+  that fails authentication returns HTTP 401 with the exact existing JSON
+  body {"error":"unauthorized"}. Check malformed and empty headers,
+  well-formed non-Bearer schemes, duplicate Authorization headers even when
+  one value is a valid bearer, and unknown, expired and revoked tokens and
+  tokens for disabled or deleted accounts. Restore fallback to local and
+  acceptance of duplicates as mutations. Check and mutate valid-bearer
+  precedence, viewer write denial, account attribution, token lifecycle and
+  legacy token handling. N1 (200 → 401) is an owner-approved exception to
+  the AGENTS.md additive API rule.
+- D2 (500 → 401) is the other owner-approved exception. In the shared auth
+  helper, reject an uncomparable bearer or selected event-stream query token
+  with the exact existing 401 in every bypass mode. Check a non-ASCII
+  credential with a legacy token configured. Restore the unguarded
+  comparison for a header and selected query token with bypass off and
+  require both checks to fail. Preserve other bypass-off auth responses and
+  event-stream query precedence. A query-only request on bypass-enabled
+  loopback uses local, a bad header there gets 401 even with a valid query
+  token, and outside the bypass the existing fallback applies to GET paths
+  ending in /events without a non-empty header bearer. Exercise restricted
+  gates with bypass on and off. For a hermetic flag-on, non-loopback peer
+  check, patch the handler's client_address if needed.
+- Document that a headerless loopback caller is local admin under the
+  bypass and can create an account and use it to override a restricted
+  gate, with audit. With no CORS allow-list, the pre-existing wildcard
+  permits that headerless path from any page in the developer's browser.
+  Restricted gates and bad-header 401s serve attribution and UX under the
+  bypass. The security guarantee holds in production with the bypass off.
+- Keep atlas/static/ unchanged. In .env.example and the deployment notes,
+  explain that after a dev DB reset the shared console api() clears a stale
+  token on 401, opens sign-in and pauses polling while the overlay is visible.
+  With no accounts the form is a dead end until reload, which enters as
+  headerless local after the token clears. To sign in as a real account,
+  sign out from local first. Direct downloads show HTTP 401 and SSE shows
+  stream failed (401), with neither path clearing the stored token. Document
+  the new 401 for stale tokens in poc/try_ai_draft.py, poc/permit_web/app.py,
+  poc/permit_web/setup.py, poc/booth_demo/app.py and
+  poc/booth_demo/setup.py in the relevant demo
+  instructions. Include proxies and tunnels forwarding a non-Atlas
+  Authorization header such as Basic.
 - Overrides require explicit boolean opt-in and a valid mandatory reason.
   Compare to the persisted excluded requester ID and audit every eligibility
   denial and invalid override reason.
-- Every Approval returns decided_by and decided_by_username. Triggers
-  expose both stored creator fields, copied to receipts on new trigger-started
-  runs only. Keep the requester private. Implement the typed validation reasons.
+- Every Approval returns decided_by, decided_by_username and decided_via.
+  Persist the method in migration 019 in the decision transaction. Exercise
+  and mutate method persistence and projection. Keep override rationale in
+  audit only. Triggers expose both stored creator fields, copied to receipts
+  on new trigger-started runs only. Keep the requester private.
+- Implement the typed authoring validation rules, including unknown_user,
+  inactive_user and user_cannot_decide where the ADR requires them. Apply
+  the ADR's fixed precedence for competing rules and multiple failing
+  gates. Assert the typed reason and gate in checks. Allow status-only PUTs
+  to draft or disabled despite invalid stored approvers, consistent with
+  ADR 0004 demotion. Check and mutate these behaviors.
+- At approval creation, apply D1. Resolve the union of active deciders
+  named by username or selected by role and skip named users who no longer
+  match. Check and mutate a valid post-G1 definition with two named users
+  after one is disabled. The other can decide and the gate stays staffed.
+  Cover all names gone with no role match and exclusion of the last match.
+  In both cases report unstaffed cause empty_eligible_set with null reason.
+- Apply N2 only to structural invalid_shape and role_cannot_decide errors.
+  Atomically park a restricted pending approval with empty eligibility and
+  record the structural reason in audit, workflow event and any alert.
+  Check and mutate both structural reasons using a pre-G1 definition and a
+  stored run snapshot. Keep the ordinary legacy gate park path unchanged.
 - Resolve the unstaffed webhook destination from the live definition and
-  deployment default. Update notify/ recognition, delivery-ID dedup,
+  deployment default. Persist a non-NULL payload even for allowlist-blocked
+  destinations. With no URL or service, record the audit and workflow event
+  only. Update notify/ recognition, delivery-ID dedup,
   composition, level-1 reminder routing/fallback, notify/check_notify.py and
   its docs. An un-updated receiver acknowledges and drops the event.
 - Extend the gate with scripts/check_gate_approvers.py. Implement the ADR's
   checks and mutations, including preserving B1 completion recovery when a
-  run has an unstaffed delivery. Move all docs named in the ADR.
+  run has an unstaffed delivery. Add the fifth hand-written ROLE_ROUTES
+  column in scripts/check_guarantees.py and update GM-06 and GM-17 Limits for
+  the bypass, bearer precedence and approver decision permission. Move all
+  docs named in the ADR.
 ```
 
 ---
@@ -549,15 +615,19 @@ First write docs/APPROVER_INBOX_PLAN.md in this repo's house style and add a sec
 docs/IMPLEMENTATION_PLAN.md and items to docs/CHECKLIST.md. Then build route /approvals
 to the DoD. Mobile first: design at 380 px and scale up. Reuse the existing server
 functions — do not add a generic Atlas proxy. Role data is for UX only; Atlas decides.
-When Atlas has G1, follow ADR 0003 (docs/adr/0003-human-gate-approvers.md). Request
-eligible=me and show decided_by and decided_by_username on decisions. On run detail,
+When Atlas has G1, follow ADR 0003 (docs/adr/0003-human-gate-approvers.md).
+Until U1 adds approver to ATLAS_ROLES in src/lib/atlas-types.ts and the role
+labels in src/lib/atlas-mappers.ts, the BFF rejects approver on login and
+/api/me, so approver decisions are API-only. Request eligible=me and show
+decided_by, decided_by_username and decided_via on decisions. On run detail,
 show the trigger and its creator on trigger-started runs and use the approval_unstaffed
 event to show "No eligible approver" on pending unstaffed gates. Flow-designer is the
 only UI that can send an admin override. Require explicit override: true and a reason.
 Show distinct states for 403 approval_not_eligible and 400 invalid_override_reason.
 Before G1, list all pending approvals. Use the Atlas capability to select the G1 path.
 Stop at the phase gate for the owner's confirmation, as CLAUDE.md requires.
-Tests: unit + contract + one Playwright spec at a mobile viewport.
+Tests: unit and contract, including approver login and /api/me and the
+decision-method display, plus one Playwright spec at a mobile viewport.
 ```
 
 ---
