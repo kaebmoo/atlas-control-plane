@@ -196,6 +196,12 @@ keep two workflows with the same name.
 
 ## With a real API token (closer to production)
 
+> **Loopback bypass and tokens (Atlas G1).** With `ATLAS_LOOPBACK_NO_AUTH=true`, leave
+> `ATLAS_TOKEN` unset to run as the headerless `local` admin, or set a **valid** Atlas token
+> to run as that account. A stale token (for example after a dev DB reset) now gets
+> `401 unauthorized` instead of silently working as `local`, and so does a non-Atlas
+> `Authorization` header forwarded by a proxy or tunnel (for example HTTP Basic).
+
 Start Atlas normally (no bypass), create an operator token, then point the PoC at it:
 
 ```bash

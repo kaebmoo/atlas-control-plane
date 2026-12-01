@@ -26,7 +26,7 @@ for shipped capabilities, guarantee limits, and the roles of the product GUI and
 
 Atlas currently supports:
 
-- Per-instance users, admin/operator/viewer/auditor RBAC, per-user API tokens,
+- Per-instance users, admin/operator/viewer/auditor/approver RBAC, per-user API tokens,
   dashboard login/logout, and authenticated audit actors.
 - Authenticated encryption for worker tokens when `ATLAS_SECRET_KEY` is set.
 - Idempotent per-job and per-workflow-run usage metering, admin/auditor JSON/CSV
@@ -758,7 +758,7 @@ python3 -m atlas.admin create-admin admin
 ```
 
 Atlas stores only password and API-token hashes. Roles are `admin`, `operator`,
-`viewer`, and `auditor`. Use `python3 -m atlas.admin --help` for user and token
+`viewer`, `auditor`, and `approver` (read plus approval decisions only). Use `python3 -m atlas.admin --help` for user and token
 management commands.
 
 `ATLAS_API_TOKEN`, when set, remains accepted as a legacy bootstrap admin token.

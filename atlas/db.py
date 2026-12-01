@@ -23,7 +23,8 @@ ARTIFACT_KINDS = frozenset({"text", "json", "markdown", "file_ref", "summary", "
 # DGA-aligned data-classification tags. Stored in artifact metadata (no schema change);
 # validated at the single create path so every creator gets the same rule.
 ARTIFACT_CLASSIFICATIONS = frozenset({"public", "internal", "confidential", "secret"})
-ROLES = frozenset({"admin", "operator", "viewer", "auditor"})
+ROLES = frozenset({"admin", "operator", "viewer", "auditor", "approver"})
+APPROVAL_DECIDER_ROLES = frozenset({"admin", "operator", "approver"})
 # A finished run never steps again: nothing it holds can still be pushed to a worker or read
 # by a node. One definition, shared by the writers that must not act on such a run.
 RUN_TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled"})
@@ -36,6 +37,38 @@ _WORKER_TOKEN_MARKER = "atlasenc:v1:"
 _AUDIT_ACTOR = contextvars.ContextVar("atlas_audit_actor", default="local")
 _AUDIT_GENESIS = "0" * 64
 _AUDIT_TEXT_FIELDS = ("action", "actor", "resource_type", "resource_id", "details", "created_at")
+
+_APPROVAL_FIELDS = (
+    "id", "run_id", "workflow_node_id", "node_key", "approval_key", "label", "reason",
+    "choices", "selected_choice", "state", "created_at", "decided_at", "updated_at",
+    "overdue_level", "decided_by", "decided_by_username", "decided_via",
+)
+_RUN_FIELDS = (
+    "id", "workflow_definition_id", "name", "state", "input", "current_nodes", "counters",
+    "error", "created_at", "started_at", "finished_at", "updated_at", "graph_snapshot",
+    "policy_snapshot", "interface_snapshot", "workflow_version_snapshot",
+)
+_TRIGGER_FIELDS = (
+    "id", "workflow_definition_id", "name", "type", "config", "enabled", "last_fired_at",
+    "next_fire_at", "created_at", "updated_at", "created_by", "created_by_username",
+    "last_event_state", "last_event_error", "last_event_at",
+)
+
+
+class ApprovalNotEligible(ValueError):
+    pass
+
+
+class InvalidOverrideReason(ValueError):
+    pass
+
+
+class UnstaffedApprovalPark(NamedTuple):
+    current_nodes: list[str]
+    counters: dict[str, Any]
+    reason: str | None
+    webhook_url: str | None
+    max_attempts: int
 
 
 class WorkflowVersionConflict(ValueError):
@@ -169,10 +202,10 @@ def decode_json(value: str | None, fallback: Any = None) -> Any:
         return fallback
 
 
-def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+def row_to_dict(row: sqlite3.Row | None, fields: tuple[str, ...] | None = None) -> dict[str, Any] | None:
     if row is None:
         return None
-    data = dict(row)
+    data = dict(row) if fields is None else {key: row[key] for key in row.keys() if key in fields}
     list_fields = {"tags", "current_nodes", "input_artifacts", "output_artifacts", "choices", "collect_files"}
     json_fields = {
         "agent_info",
@@ -191,12 +224,24 @@ def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     for key in list_fields | json_fields:
         if key in data:
             data[key] = decode_json(data[key], [] if key in list_fields else {})
-    for key in ("default_reply", "interface", "interface_snapshot"):
+    for key in ("default_reply", "interface", "interface_snapshot", "eligible_user_ids"):
         # Nullable, decode-to-None columns: unlike graph/policy (NOT NULL, fall back to
         # {}), SQL NULL here means "no authoritative contract" and must stay None, not {}.
         if key in data:
             data[key] = decode_json(data[key])
+    if "eligible_user_ids" in data and row["eligible_user_ids"] is not None and not isinstance(data["eligible_user_ids"], list):
+        data["eligible_user_ids"] = []  # non-NULL but unreadable: restricted and unstaffed, never legacy
     return data
+
+
+def _public_workflow_run(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    run = row_to_dict(row, _RUN_FIELDS)
+    if row is not None and run is not None and row["trigger_id"] is not None:
+        run["trigger"] = {
+            "id": row["trigger_id"], "created_by": row["trigger_created_by"],
+            "created_by_username": row["trigger_created_by_username"],
+        }
+    return run
 
 
 SCHEMA = """
@@ -845,6 +890,16 @@ def _verify_audit_rows(rows: Iterable[sqlite3.Row]) -> dict[str, Any]:
 # (a step re-run after a crash-before-version-record is a no-op) and lets a legacy
 # pre-schema_version DB migrate forward by simply applying every step.
 # ponytail: append new tables/columns as new steps here; never edit a shipped step.
+def _migration_019_gate_approvers(conn: sqlite3.Connection) -> None:
+    _add_missing_columns(conn, "approvals", dict.fromkeys(
+        ("eligible_user_ids", "excluded_requester_id", "decided_by", "decided_by_username", "decided_via"), "TEXT",
+    ))
+    _add_missing_columns(conn, "workflow_runs", dict.fromkeys(
+        ("created_by", "trigger_id", "trigger_created_by", "trigger_created_by_username"), "TEXT",
+    ))
+    _add_missing_columns(conn, "workflow_triggers", dict.fromkeys(("created_by", "created_by_username"), "TEXT"))
+
+
 MIGRATIONS: list[str | Any] = [
     SCHEMA,
     _migration_002_jobs_columns,
@@ -864,6 +919,7 @@ MIGRATIONS: list[str | Any] = [
     _migration_016_workflow_status_backfill,
     _migration_017_approval_sla,
     _migration_018_audit_chain,
+    _migration_019_gate_approvers,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -1510,18 +1566,22 @@ class Database:
             self.audit("workflow_definition.delete", "workflow_definition", definition_id)
         return deleted
 
-    def create_workflow_run(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def create_workflow_run(
+        self, payload: dict[str, Any], *, created_by: str | None = None, trigger: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         run_id = payload.get("id") or new_id("wfr")
         now = now_iso()
+        trigger = trigger or {}
         with self._lock, self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO workflow_runs(
                   id, workflow_definition_id, name, state, input, current_nodes,
                   counters, error, created_at, started_at, finished_at, updated_at,
-                  graph_snapshot, policy_snapshot, interface_snapshot, workflow_version_snapshot
+                  graph_snapshot, policy_snapshot, interface_snapshot, workflow_version_snapshot,
+                  created_by, trigger_id, trigger_created_by, trigger_created_by_username
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -1540,6 +1600,7 @@ class Database:
                     encode_json(payload["policy_snapshot"]) if payload.get("policy_snapshot") is not None else None,
                     encode_json(payload["interface_snapshot"]) if payload.get("interface_snapshot") is not None else None,
                     payload.get("workflow_version_snapshot"),
+                    created_by, trigger.get("id"), trigger.get("created_by"), trigger.get("created_by_username"),
                 ),
             )
         self.audit("workflow_run.create", "workflow_run", run_id, {"workflow_definition_id": payload.get("workflow_definition_id")})
@@ -1553,7 +1614,7 @@ class Database:
     def get_workflow_run(self, run_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM workflow_runs WHERE id = ?", (run_id,)).fetchone()
-        return row_to_dict(row)
+        return _public_workflow_run(row)
 
     def list_workflow_runs(self, limit: int = 100, workflow_definition_id: str | None = None) -> list[dict[str, Any]]:
         if workflow_definition_id:
@@ -1564,7 +1625,7 @@ class Database:
             params = (limit,)
         with self.connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-        return [row_to_dict(row) or {} for row in rows]
+        return [_public_workflow_run(row) or {} for row in rows]
 
     def list_workflow_runs_for_reconciliation(self) -> list[dict[str, Any]]:
         # Terminal history must never push a paused or active run out of the startup scan.
@@ -1572,7 +1633,13 @@ class Database:
             rows = conn.execute(
                 "SELECT * FROM workflow_runs WHERE state IN ('queued', 'running', 'paused') ORDER BY created_at DESC"
             ).fetchall()
-        return [row_to_dict(row) or {} for row in rows]
+        return [_public_workflow_run(row) or {} for row in rows]
+
+    def get_run_requester_account(self, run_id: str) -> str | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT created_by FROM workflow_runs WHERE id = ?", (run_id,)).fetchone()
+        requester = row["created_by"] if row else None
+        return requester if requester and not requester.startswith("system:") else None
 
     def mark_workflow_recovery_required(
         self, run_id: str, counters: dict[str, Any], recovery: dict[str, Any], node_errors: dict[str, str],
@@ -1837,7 +1904,10 @@ class Database:
         has_more = len(rows) > limit
         return [row_to_dict(row) or {} for row in rows[:limit]], has_more
 
-    def create_approval(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def create_approval(
+        self, payload: dict[str, Any], *, eligible_user_ids: list[str] | None = None,
+        excluded_requester_id: str | None = None, unstaffed: UnstaffedApprovalPark | None = None,
+    ) -> dict[str, Any]:
         approval_id = payload.get("id") or new_id("apr")
         now = now_iso()
         with self._lock, self.connect() as conn:
@@ -1845,9 +1915,9 @@ class Database:
                 """
                 INSERT OR IGNORE INTO approvals(
                   id, run_id, workflow_node_id, node_key, approval_key, label,
-                  reason, choices, state, created_at, updated_at
+                  reason, choices, state, created_at, updated_at, eligible_user_ids, excluded_requester_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
                 """,
                 (
                     approval_id,
@@ -1860,27 +1930,67 @@ class Database:
                     encode_json(payload.get("choices") or []),
                     now,
                     now,
+                    encode_json(eligible_user_ids) if eligible_user_ids is not None else None,
+                    excluded_requester_id,
                 ),
             )
-            if not cursor.rowcount:
+            if not cursor.rowcount or unstaffed is not None:
                 row = conn.execute(
                     "SELECT * FROM approvals WHERE run_id = ? AND approval_key = ?",
                     (payload["run_id"], payload["approval_key"]),
                 ).fetchone()
-                return row_to_dict(row) or {}
+                approval = row_to_dict(row) or {}
+                if cursor.rowcount and unstaffed is not None:
+                    self._park_unstaffed_approval(conn, approval, unstaffed, now)
+                return approval
         self.audit("approval.create", "approval", approval_id, {"run_id": payload["run_id"], "node_key": payload["node_key"]})
-        return self.get_approval(approval_id) or {}
+        return self.get_approval(approval_id, private=True) or {}
 
-    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+    def _park_unstaffed_approval(
+        self, conn: sqlite3.Connection, approval: dict[str, Any], park: UnstaffedApprovalPark, now: str,
+    ) -> None:
+        approval_id, run_id, node_key = approval["id"], approval["run_id"], approval["node_key"]
+        self._update_workflow_node(conn, approval["workflow_node_id"], {"state": "waiting_for_human"})
+        self._update_workflow_run(conn, run_id, {
+            "state": "waiting_for_human", "current_nodes": park.current_nodes, "counters": park.counters,
+        })
+        self._append_audit(conn, "approval.create", "approval", approval_id, {"run_id": run_id, "node_key": node_key})
+        self._append_workflow_event(conn, run_id, "approval_created", {
+            "approval_id": approval_id, "label": approval["label"], "reason": approval["reason"],
+            "choices": approval["choices"],
+        }, node_key, now)
+        signal = {
+            "cause": "invalid_gate_approvers" if park.reason else "empty_eligible_set", "reason": park.reason,
+        }
+        details = {"approval_id": approval_id, "run_id": run_id, "node_key": node_key, **signal}
+        self._append_audit(conn, "approval.unstaffed", "approval", approval_id, details)
+        self._append_workflow_event(conn, run_id, "approval_unstaffed", details, node_key, now)
+        if park.webhook_url:
+            run = conn.execute("SELECT workflow_definition_id, name FROM workflow_runs WHERE id = ?", (run_id,)).fetchone()
+            delivery_id, created = self._insert_delivery(conn, {
+                "id": f"dlv_apr_{approval_id}_unstaffed",
+                "run_id": run_id, "url": park.webhook_url, "max_attempts": park.max_attempts,
+                "payload": {
+                    "event": "approval_unstaffed", **signal,
+                    "approval": {key: approval[key] for key in ("id", "label", "reason", "created_at")},
+                    "run": {"id": run_id, "node_key": node_key,
+                            "workflow_definition_id": run["workflow_definition_id"], "workflow_name": run["name"]},
+                },
+            })
+            if created:
+                self._append_audit(conn, "delivery.create", "delivery", delivery_id, {"run_id": run_id})
+
+    def get_approval(self, approval_id: str, *, private: bool = False) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
-        return row_to_dict(row)
+        return row_to_dict(row, None if private else _APPROVAL_FIELDS)
 
     def list_approvals(
         self,
         limit: int = 100,
         state: str | None = None,
         run_id: str | None = None,
+        *, eligible_identity: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         where = []
         params: list[Any] = []
@@ -1890,6 +2000,18 @@ class Database:
         if run_id:
             where.append("run_id = ?")
             params.append(run_id)
+        if eligible_identity is not None:
+            caller_id = eligible_identity.get("id")
+            if caller_id is None:
+                if eligible_identity.get("role") not in APPROVAL_DECIDER_ROLES:
+                    return []
+                where.append("eligible_user_ids IS NULL")
+            else:
+                where.append("""EXISTS (
+                    SELECT 1 FROM users WHERE id = ? AND status = 'active'
+                    AND role IN (SELECT value FROM json_each(?))
+                ) AND (eligible_user_ids IS NULL OR ? IN (SELECT value FROM json_each(eligible_user_ids)))""")
+                params.extend((caller_id, encode_json(sorted(APPROVAL_DECIDER_ROLES)), caller_id))
         sql = "SELECT * FROM approvals"
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -1897,43 +2019,103 @@ class Database:
         params.append(limit)
         with self.connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-        return [row_to_dict(row) or {} for row in rows]
+        return [row_to_dict(row, _APPROVAL_FIELDS) or {} for row in rows]
 
-    def decide_approval(self, approval_id: str, decision: str) -> dict[str, Any]:
+    @staticmethod
+    def _decision_account(conn: sqlite3.Connection, identity: dict[str, Any]) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT username, role, status FROM users WHERE id = ?", (identity.get("id"),),
+        ).fetchone()
+
+    @staticmethod
+    def _approval_method(
+        approval: dict[str, Any], identity: dict[str, Any], account: sqlite3.Row | None,
+    ) -> str | None:
+        eligible = approval["eligible_user_ids"]
+        if eligible is None:
+            return "legacy"
+        caller_id = identity.get("id")
+        if caller_id is None or account is None or account["status"] != "active":
+            return None
+        if account["role"] not in APPROVAL_DECIDER_ROLES or caller_id == approval["excluded_requester_id"]:
+            return None
+        if caller_id in eligible:
+            return "eligible"
+        return "admin_override" if account["role"] == "admin" else None
+
+    def approval_method(self, approval: dict[str, Any], identity: dict[str, Any]) -> str | None:
+        with self.connect() as conn:
+            return self._approval_method(approval, identity, self._decision_account(conn, identity))
+
+    @staticmethod
+    def _approval_decision_details(
+        approval: dict[str, Any], identity: dict[str, Any], decision: str,
+    ) -> dict[str, Any]:
+        return {"run_id": approval["run_id"], "node_key": approval["node_key"],
+                "caller_user_id": identity.get("id"), "decision": decision}
+
+    def audit_approval_denial(
+        self, approval: dict[str, Any], identity: dict[str, Any], decision: str, *, invalid_reason: bool = False,
+    ) -> None:
+        details = self._approval_decision_details(approval, identity, decision)
+        if invalid_reason:
+            details["error"] = "invalid_override_reason"
+        self.audit("approval.decision_denied", "approval", approval["id"], details)
+
+    def decide_approval(
+        self, approval_id: str, decision: str, *, identity: dict[str, Any] | None = None,
+        override_reason: str | None = None,
+    ) -> dict[str, Any]:
         if decision not in {"approved", "rejected"}:
             raise ValueError(f"unsupported approval decision: {decision}")
-        now = now_iso()
-        with self._lock, self.connect() as conn:
-            approval = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
-            if not approval:
-                raise ValueError(f"Unknown approval_id: {approval_id}")
-            if approval["state"] != "pending":
-                raise ValueError(f"approval {approval_id} already {approval['state']}")
-            conn.execute(
-                "UPDATE approvals SET state = ?, decided_at = ?, updated_at = ? WHERE id = ? AND state = 'pending'",
-                (decision, now, now, approval_id),
-            )
-        self.audit(f"approval.{decision}", "approval", approval_id, {"run_id": approval["run_id"], "node_key": approval["node_key"]})
-        return self.get_approval(approval_id) or {}
+        return self._decide_approval(approval_id, decision, None, identity or {}, override_reason)
 
-    def choose_approval(self, approval_id: str, choice: str) -> dict[str, Any]:
+    def choose_approval(
+        self, approval_id: str, choice: str, *, identity: dict[str, Any] | None = None,
+        override_reason: str | None = None,
+    ) -> dict[str, Any]:
+        return self._decide_approval(approval_id, "chosen", choice, identity or {}, override_reason)
+
+    def _decide_approval(
+        self, approval_id: str, decision: str, choice: str | None, identity: dict[str, Any],
+        override_reason: str | None,
+    ) -> dict[str, Any]:
         now = now_iso()
         with self._lock, self.connect() as conn:
-            approval = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            approval = row_to_dict(conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone())
             if not approval:
                 raise ValueError(f"Unknown approval_id: {approval_id}")
+            account = self._decision_account(conn, identity)
+            method = self._approval_method(approval, identity, account)
+            if method is None or (method == "admin_override" and override_reason is None):
+                self._append_audit(conn, "approval.decision_denied", "approval", approval_id,
+                                   self._approval_decision_details(approval, identity, decision))
+                conn.commit()
+                raise ApprovalNotEligible()
             if approval["state"] != "pending":
                 raise ValueError(f"approval {approval_id} already {approval['state']}")
-            choices = decode_json(approval["choices"], [])
-            if choice not in {item.get("id") for item in choices if isinstance(item, dict)}:
-                raise ValueError(f"unknown approval choice: {choice}")
+            details = {"run_id": approval["run_id"], "node_key": approval["node_key"]}
+            if decision == "chosen":
+                if choice not in {item.get("id") for item in approval["choices"] if isinstance(item, dict)}:
+                    raise ValueError(f"unknown approval choice: {choice}")
+                details["choice"] = choice
+            caller_id = identity.get("id")
+            username = (account["username"] if account else identity.get("username")) if caller_id else None
             cursor = conn.execute(
-                "UPDATE approvals SET state = 'chosen', selected_choice = ?, decided_at = ?, updated_at = ? WHERE id = ? AND state = 'pending'",
-                (choice, now, now, approval_id),
+                """UPDATE approvals SET state = ?, selected_choice = ?, decided_at = ?, updated_at = ?,
+                     decided_by = ?, decided_by_username = ?, decided_via = ?
+                   WHERE id = ? AND state = 'pending'""",
+                (decision, choice if decision == "chosen" else approval["selected_choice"],
+                 now, now, caller_id, username, method, approval_id),
             )
             if not cursor.rowcount:
                 raise ValueError(f"approval {approval_id} was already decided")
-        self.audit("approval.chosen", "approval", approval_id, {"run_id": approval["run_id"], "node_key": approval["node_key"], "choice": choice})
+            self._append_audit(conn, f"approval.{decision}", "approval", approval_id, details)
+            if method == "admin_override":
+                override_details = self._approval_decision_details(approval, identity, decision)
+                self._append_audit(conn, "approval.admin_override", "approval", approval_id,
+                                   {**override_details, "reason": override_reason})
         return self.get_approval(approval_id) or {}
 
     @staticmethod
@@ -1947,17 +2129,20 @@ class Database:
         )
         return ids
 
-    def create_workflow_trigger(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def create_workflow_trigger(
+        self, payload: dict[str, Any], *, identity: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         trigger_id = payload.get("id") or new_id("wtr")
         now = now_iso()
+        creator_id = (identity or {}).get("id")
         with self._lock, self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO workflow_triggers(
                   id, workflow_definition_id, name, type, config, enabled,
-                  last_fired_at, next_fire_at, created_at, updated_at
+                  last_fired_at, next_fire_at, created_at, updated_at, created_by, created_by_username
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     trigger_id,
@@ -1970,6 +2155,8 @@ class Database:
                     payload.get("next_fire_at"),
                     now,
                     now,
+                    creator_id,
+                    identity.get("username") if creator_id and identity else None,
                 ),
             )
         self.audit("workflow_trigger.create", "workflow_trigger", trigger_id, {"workflow_definition_id": payload["workflow_definition_id"]})
@@ -1978,7 +2165,7 @@ class Database:
     def get_workflow_trigger(self, trigger_id: str) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM workflow_triggers WHERE id = ?", (trigger_id,)).fetchone()
-        return row_to_dict(row)
+        return row_to_dict(row, _TRIGGER_FIELDS)
 
     def update_workflow_trigger(self, trigger_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         allowed = {
@@ -2043,7 +2230,7 @@ class Database:
         params.append(limit)
         with self.connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-        return [row_to_dict(row) or {} for row in rows]
+        return [row_to_dict(row, _TRIGGER_FIELDS) or {} for row in rows]
 
     def has_workflow_trigger_event_dedupe(self, trigger_id: str, dedupe_key: str) -> bool:
         with self.connect() as conn:

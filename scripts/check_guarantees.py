@@ -23,42 +23,42 @@ from check_lib import request_json
 
 LEVELS = {"enforced-atlas", "enforced-worker", "declared", "not-guaranteed"}
 JOIN_GRAPH = {"start": "done", "nodes": [{"id": "done", "type": "join", "mode": "all"}], "edges": []}
-ROLES = ("admin", "operator", "viewer", "auditor")
+ROLES = ("admin", "operator", "viewer", "auditor", "approver")
 
 # Expectations are hand-written product policy, independent of Atlas's permission map.
-# Columns: admin, operator, viewer, auditor. Each route exercises a real handler.
+# Columns: admin, operator, viewer, auditor, approver. Each route exercises a real handler.
 ROLE_ROUTES = (
-    ("POST", "/api/approvals/{approval}/approve", {}, (True, True, False, False)),
-    ("POST", "/api/approvals/{approval}/reject", {}, (True, True, False, False)),
-    ("POST", "/api/approvals/{approval}/choose", {"choice": "yes"}, (True, True, False, False)),
-    ("POST", "/api/jobs", {"worker_id": "{worker}", "conversation_id": "{conversation}", "prompt": "role check"}, (True, True, False, False)),
-    ("POST", "/api/jobs/{job}/cancel", {}, (True, True, False, False)),
-    ("POST", "/api/routes/resolve", {"worker_id": "{worker}"}, (True, True, False, False)),
-    ("POST", "/api/workflow-runs", {"workflow_definition_id": "{workflow}", "hold": True}, (True, True, False, False)),
-    ("POST", "/api/workflow-runs/{run}/cancel", {}, (True, True, False, False)),
-    ("POST", "/api/artifacts", {"run_id": "{run}", "key": "role", "kind": "text", "content": "check"}, (True, True, False, False)),
-    ("POST", "/api/workflows", {"name": "Role check", "graph": JOIN_GRAPH}, (True, True, False, False)),
-    ("PUT", "/api/workflows/{workflow}", {"name": "Updated role check"}, (True, True, False, False)),
-    ("GET", "/api/audit", None, (True, False, False, True)),
-    ("GET", "/api/audit/verify", None, (True, False, False, True)),
-    ("GET", "/api/usage", None, (True, False, False, True)),
-    ("GET", "/api/users", None, (True, False, False, False)),
-    ("POST", "/api/users", {"username": "created-by-{role}", "password": "check-password", "role": "viewer"}, (True, False, False, False)),
-    ("GET", "/api/tokens", None, (True, False, False, False)),
-    ("POST", "/api/packs/import", {"schema_version": 1, "name": "Role pack", "version": "1", "workflows": [{"name": "Packed join", "graph": JOIN_GRAPH}]}, (True, True, False, False)),
-    ("GET", "/api/packs", None, (True, True, True, True)),
-    ("POST", "/api/workflow-triggers", {"workflow_definition_id": "{workflow}", "type": "manual"}, (True, True, False, False)),
-    ("POST", "/api/workflow-triggers/{trigger}/fire", {}, (True, True, False, False)),
-    ("POST", "/api/workers", {"id": "{worker}", "name": "Registry check", "base_url": "{worker_url}"}, (True, False, False, False)),
-    ("POST", "/api/workers/{worker}/sync-mode", {"sync_mode": "disabled"}, (True, False, False, False)),
-    ("POST", "/api/workers/poll", {}, (True, True, False, False)),
-    ("POST", "/api/workers/{worker}/poll", {}, (True, True, False, False)),
-    ("POST", "/api/workspaces", {"worker_id": "{worker}", "workspace_key": "role-{role}", "workspace_dir": "/tmp/role-check"}, (True, True, False, False)),
-    ("GET", "/api/deliveries", None, (True, True, False, True)),
-    ("POST", "/api/deliveries/{delivery}/retry", {}, (True, True, False, False)),
-    ("GET", "/api/workflows", None, (True, True, True, True)),
-    ("GET", "/api/me", None, (True, True, True, True)),
-    ("POST", "/api/auth/logout", {}, (True, True, True, True)),
+    ("POST", "/api/approvals/{approval}/approve", {}, (True, True, False, False, True)),
+    ("POST", "/api/approvals/{approval}/reject", {}, (True, True, False, False, True)),
+    ("POST", "/api/approvals/{approval}/choose", {"choice": "yes"}, (True, True, False, False, True)),
+    ("POST", "/api/jobs", {"worker_id": "{worker}", "conversation_id": "{conversation}", "prompt": "role check"}, (True, True, False, False, False)),
+    ("POST", "/api/jobs/{job}/cancel", {}, (True, True, False, False, False)),
+    ("POST", "/api/routes/resolve", {"worker_id": "{worker}"}, (True, True, False, False, False)),
+    ("POST", "/api/workflow-runs", {"workflow_definition_id": "{workflow}", "hold": True}, (True, True, False, False, False)),
+    ("POST", "/api/workflow-runs/{run}/cancel", {}, (True, True, False, False, False)),
+    ("POST", "/api/artifacts", {"run_id": "{run}", "key": "role", "kind": "text", "content": "check"}, (True, True, False, False, False)),
+    ("POST", "/api/workflows", {"name": "Role check", "graph": JOIN_GRAPH}, (True, True, False, False, False)),
+    ("PUT", "/api/workflows/{workflow}", {"name": "Updated role check"}, (True, True, False, False, False)),
+    ("GET", "/api/audit", None, (True, False, False, True, False)),
+    ("GET", "/api/audit/verify", None, (True, False, False, True, False)),
+    ("GET", "/api/usage", None, (True, False, False, True, False)),
+    ("GET", "/api/users", None, (True, False, False, False, False)),
+    ("POST", "/api/users", {"username": "created-by-{role}", "password": "check-password", "role": "viewer"}, (True, False, False, False, False)),
+    ("GET", "/api/tokens", None, (True, False, False, False, False)),
+    ("POST", "/api/packs/import", {"schema_version": 1, "name": "Role pack", "version": "1", "workflows": [{"name": "Packed join", "graph": JOIN_GRAPH}]}, (True, True, False, False, False)),
+    ("GET", "/api/packs", None, (True, True, True, True, True)),
+    ("POST", "/api/workflow-triggers", {"workflow_definition_id": "{workflow}", "type": "manual"}, (True, True, False, False, False)),
+    ("POST", "/api/workflow-triggers/{trigger}/fire", {}, (True, True, False, False, False)),
+    ("POST", "/api/workers", {"id": "{worker}", "name": "Registry check", "base_url": "{worker_url}"}, (True, False, False, False, False)),
+    ("POST", "/api/workers/{worker}/sync-mode", {"sync_mode": "disabled"}, (True, False, False, False, False)),
+    ("POST", "/api/workers/poll", {}, (True, True, False, False, False)),
+    ("POST", "/api/workers/{worker}/poll", {}, (True, True, False, False, False)),
+    ("POST", "/api/workspaces", {"worker_id": "{worker}", "workspace_key": "role-{role}", "workspace_dir": "/tmp/role-check"}, (True, True, False, False, False)),
+    ("GET", "/api/deliveries", None, (True, True, False, True, False)),
+    ("POST", "/api/deliveries/{delivery}/retry", {}, (True, True, False, False, False)),
+    ("GET", "/api/workflows", None, (True, True, True, True, True)),
+    ("GET", "/api/me", None, (True, True, True, True, True)),
+    ("POST", "/api/auth/logout", {}, (True, True, True, True, True)),
 )
 
 
@@ -176,6 +176,11 @@ def check_role_routes(runtime: AtlasRuntime, base: str, worker_id: str) -> None:
             if allowed[index]:
                 assert status not in (401, 403) and status < 500, context
                 assert 200 <= status < 300, context  # real fixtures should reach the handler successfully
+                if role == "approver" and "{approval}" in route:
+                    outcome = {"approve": "approved", "reject": "rejected", "choose": "chosen"}[route.rsplit("/", 1)[1]]
+                    rows = [row for row in runtime.db.list_audit(10000)
+                            if row["action"] == f"approval.{outcome}" and row["resource_id"] == ids["approval"]]
+                    assert len(rows) == 1 and rows[0]["actor"] == role, (context, rows)
                 if route == "/api/jobs":
                     wait_for_idle(runtime)
                     assert runtime.db.get_job(body["job"]["id"])["state"] == "succeeded"

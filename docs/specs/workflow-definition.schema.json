@@ -220,6 +220,31 @@
         "type": {"const": "human_gate"},
         "label": {"type": "string"},
         "reason": {"type": "string"},
+        "approvers": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "users": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^(?![\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])(?![\\s\\S]*[\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?![\\s\\S]))"
+              }
+            },
+            "roles": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {"enum": ["admin", "operator", "approver"]}
+            },
+            "exclude_requester": {"type": "boolean", "default": false}
+          },
+          "anyOf": [
+            {"required": ["users"], "properties": {"users": {"minItems": 1}}},
+            {"required": ["roles"], "properties": {"roles": {"minItems": 1}}}
+          ]
+        },
         "choices": {
           "type": "array",
           "minItems": 1,

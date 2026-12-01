@@ -26,6 +26,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Gate approvers** (plan stage G1, [ADR 0003](docs/adr/0003-human-gate-approvers.md)): a
+  `human_gate` can carry `approvers` (`users`, `roles`, `exclude_requester`). Atlas stores the
+  eligible accounts with each approval when the gate opens, and only those accounts — with
+  current decision permission — can approve, reject or choose. An admin outside the set can
+  decide only with `override: true` and a mandatory `reason`; the excluded requester and the
+  ID-less `local` / `legacy` identities cannot. Every refusal is audited. Gates without
+  `approvers` keep their existing behaviour.
+- New role **`approver`**: read access plus approval decisions, nothing else.
+- Every Approval returns `decided_by`, `decided_by_username` and `decided_via`
+  (`eligible` | `admin_override` | `legacy`). Triggers return `created_by` and
+  `created_by_username`; new trigger-started runs return a `trigger` receipt.
+- `GET /api/approvals?eligible=me` lists the approvals the caller can decide.
+- A gate that opens with nobody eligible stays pending and sends one signed
+  `approval_unstaffed` alert (contract v1) on the approval webhook; the `notify/` sidecar
+  turns it into a human notification.
+- Typed `400 invalid_gate_approvers` (`node_key`, `reason`) on workflow saves, activation,
+  validation, pack import and AI draft/repair. Schema migration 019.
+- **Behaviour change (owner-approved, ADR 0003 N1):** with `ATLAS_LOOPBACK_NO_AUTH=true`, a
+  request that sends an `Authorization` header is now authenticated: a valid token keeps its
+  own account and role, and a stale, malformed, non-Bearer or duplicate header gets
+  `401 unauthorized` instead of running as the `local` admin. Requests without the header
+  are unchanged.
+- **Behaviour change (owner-approved, ADR 0003 D2):** a credential that cannot be compared
+  (for example a non-ASCII bearer) gets `401 unauthorized` instead of a 500.
+
 - **Three proposed ADRs** (plan stage ADR; `Status: Proposed`, no code):
   `docs/adr/0003-human-gate-approvers.md`, `docs/adr/0004-gate-required-workers.md`,
   `docs/adr/0005-sso-oidc.md`. Each traces the plan's defaults against the code and

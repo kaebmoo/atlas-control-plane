@@ -30,6 +30,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from email import policy
+from email.parser import Parser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -191,6 +193,55 @@ def closed_port() -> int:
     return port
 
 
+def check_approval_unstaffed(
+    server: NotifyServer, smtp: FakeSMTP, config_path: Path, db_path: Path,
+) -> None:
+    port = server.server_address[1]
+    count = len(smtp.messages)
+    store = Store(db_path)
+    rows = store.count()
+    delivery_id = "dlv_apr_apr_1_unstaffed"
+    payload = body(delivery_id, event="approval_unstaffed",
+                   extra={"cause": "empty_eligible_set", "reason": None})
+    for key in ("choices", "age_hours", "level", "threshold_hours"):
+        del payload["approval"][key]
+    raw = canonical(payload)
+    assert post(port, raw, "sha256=" + "0" * 64) == 401
+    assert store.count() == rows
+    assert post(port, raw, sign(raw)) == 204
+    wait_until(lambda: outcomes_of(db_path, delivery_id) == {"smtp:lvl1@check": "sent"}, "unstaffed routed")
+    rcpts, data = smtp.messages[count]
+    assert rcpts == ["lvl1@check"]
+    message = Parser(policy=policy.default).parsestr(data)
+    content = f"{message['Subject']}\n{message.get_body().get_content()}"
+    for value in ("Approval unstaffed", "dept_head_approval", "apr_1", "wfr_1", "override", "cancel"):
+        assert value in content, content
+    assert "threshold" not in content and "days" not in content and "Reminder" not in content
+
+    server.notifier = Notifier(load_config(config_path), Store(db_path), SECRET, None, TELEGRAM_TOKEN)
+    assert post(port, raw, sign(raw)) == 204
+    assert post(port, raw, sign(raw)) == 204
+    for index, (node_key, recipient) in enumerate(
+        (("dept_head_approval", "lvl1@check"), ("unconfigured_gate", "ops@check")), start=1,
+    ):
+        next_id = f"dlv_apr_apr_{index + 1}_unstaffed"
+        payload.update(delivery_id=next_id, cause="invalid_gate_approvers", reason="role_cannot_decide")
+        payload["run"]["node_key"] = node_key
+        payload["approval"]["level"] = 2
+        routed = canonical(payload)
+        assert post(port, routed, sign(routed)) == 204
+        wait_until(lambda delivery_id=next_id, to=recipient: outcomes_of(db_path, delivery_id) == {f"smtp:{to}": "sent"},
+                   "unstaffed channel outcome")
+        assert smtp.messages[count + index][0] == [recipient]
+        assert "role_cannot_decide" in smtp.messages[count + index][1]
+
+    # An older receiver sees an unknown event, acknowledges it and drops it before claiming.
+    unknown = canonical({**payload, "event": "future_approval_event", "delivery_id": "dlv_future"})
+    assert post(port, unknown, sign(unknown)) == 204
+    time.sleep(0.2)
+    assert store.count() == rows + 3 and len(smtp.messages) == count + 3
+
+
 def main() -> None:
     captured: list[str] = []
 
@@ -333,6 +384,7 @@ def main() -> None:
                    "both outcomes recorded")
         recorded = outcomes_of(db_path, "dlv_apr_apr_4_l1")
         assert recorded["telegram:77"] == "sent" and recorded["smtp:dead@check"].startswith("error:"), recorded
+        check_approval_unstaffed(server, smtp, config_path, db_path)
 
     print("notify check ok")
 

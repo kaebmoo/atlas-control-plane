@@ -53,6 +53,31 @@ Atlas persists in SQLite.
 | **audit log** | Operator and system actions |
 | **usage event** | Idempotent raw usage record for one terminal job or workflow run |
 
+### Accounts and loopback access
+
+Atlas checks a selected bearer against `ATLAS_API_TOKEN` before checking
+per-account tokens. A legacy match uses the ID-less `legacy` admin.
+Valid account bearers keep the account's current role, including on loopback.
+The `approver` role has instance-wide ordinary `read` and
+`approvals.decide`, with no execution or workflow management permissions.
+
+Under N1, `ATLAS_LOOPBACK_NO_AUTH=true` applies only to socket peers
+`127.0.0.1` and `::1`. Only a request with no `Authorization` header
+uses ID-less `local` admin, even if it has a query token. Empty, non-Bearer,
+malformed, duplicate or otherwise failing headers get HTTP 401. RBAC
+still applies after authentication. Outside the bypass, a non-empty
+`Bearer ` header takes precedence over the first parsed query token,
+which is eligible only on GET requests whose path ends in `/events`.
+Under D2, an uncomparable credential such as a non-ASCII bearer or a
+selected non-ASCII query token gets HTTP 401 `{"error":"unauthorized"}`
+in every mode.
+
+The bypass defaults to off. With it enabled and CORS left at its wildcard
+default, pages in the developer's browser can make headerless admin requests.
+A `local` admin can create a real admin account and use the restricted-gate
+override path. The restricted decision guarantee assumes production with
+the bypass off, including behind a same-host proxy or BFF.
+
 ---
 
 ## 2. Routing order
@@ -176,6 +201,7 @@ Pauses for a person. Creates no job.
 | `label` | Button/title shown to the operator |
 | `reason` | Why approval is needed |
 | `choices` | For a choice gate: list of `{id, label}` |
+| `approvers` | Optional username/role selectors and requester exclusion for a restricted gate |
 
 See [§13](#13-human-gates--approvals).
 
@@ -531,6 +557,11 @@ unguarded self-triggering to prevent infinite loops.
 Trigger events progress through `received` → `started`, or `ignored` (e.g.
 duplicate `dedupe_key`) or `failed`.
 
+Trigger records preserve the creator's account ID and username at creation.
+New trigger-started runs carry a `trigger` receipt with that attribution.
+All trigger starts use a system requester, so no account is excluded as
+requester solely by creating or firing a trigger.
+
 API examples are in [Workflow Examples](workflow-examples.md).
 
 ---
@@ -550,6 +581,25 @@ gate can be decided **once**.
 Approval state literals: `pending` → `approved` | `rejected` | `chosen` (a
 choice-gate decision; the picked id is stored in `selected_choice`) |
 `cancelled` (set on any still-`pending` approval when the run is cancelled).
+
+Omit `approvers` for legacy authorization by role. A configured gate
+resolves `users` and `roles` to active accounts with decision permission
+and saves their IDs for each visit. `exclude_requester: true` excludes
+the identified direct requester, including from admin override. Atlas
+rechecks account activity and decision permission at decision time. An
+out-of-set active admin can override with explicit opt-in and a valid reason.
+ID-less identities can decide legacy approvals. Approver decisions and
+admin overrides use the API until Flow Designer U1. The embedded console
+stays read-only for the approver role.
+
+An empty snapshot, including one forced by structurally invalid stored
+selectors, leaves a restricted approval pending for an authorized override
+or run cancellation. Atlas records an audit and run event and, if the
+outbound service and URL are configured, immediately creates a signed
+`approval_unstaffed` alert. Decisions expose the account ID, decision-time
+username and `decided_via` method. The override reason stays in the audit.
+See the [API reference](specs/api-reference-en.md#10-approvals) for the
+selector, inbox and decision contracts.
 
 A still-`pending` approval ages. Each threshold in `policy.approval_overdue_hours`
 (or the deployment default `ATLAS_APPROVAL_OVERDUE_HOURS`) fires exactly one signed

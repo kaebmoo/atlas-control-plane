@@ -488,6 +488,13 @@ class OutboundService:
             }
         )
 
+    def dispatch_pending(self, delivery_id: str, stop: threading.Event | None = None) -> None:
+        delivery = self.db.get_delivery(delivery_id)
+        if delivery and delivery["status"] == "pending":
+            run = self.db.get_workflow_run(delivery["run_id"])
+            if run:
+                self._drive_owned(delivery, run, stop)
+
     def reconcile(self, stop: threading.Event | None = None) -> None:
         """Crash/restart recovery — no delivery-attempt thread survives a restart. Complete on
         both axes, keyed off the deliveries/runs tables directly (NOT a capped run scan, so an
@@ -501,12 +508,7 @@ class OutboundService:
         for delivery_id in self.db.iter_pending_delivery_ids():
             if stop is not None and stop.is_set():
                 return
-            delivery = self.db.get_delivery(delivery_id)
-            if not delivery or delivery["status"] != "pending":
-                continue  # a concurrent live attempt may have already moved it
-            run = self.db.get_workflow_run(delivery["run_id"])
-            if run:
-                self._drive_owned(delivery, run, stop)
+            self.dispatch_pending(delivery_id, stop)
         if stop is not None and stop.is_set():
             return
         for run_id in self.db.runs_missing_webhook_delivery():

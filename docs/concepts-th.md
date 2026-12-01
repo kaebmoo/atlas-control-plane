@@ -53,6 +53,30 @@ Atlas เก็บใน SQLite
 | **audit log** | บันทึก action ของผู้ใช้และระบบ |
 | **usage event** | raw usage แบบ idempotent สำหรับ terminal job หรือ workflow run หนึ่งรายการ |
 
+### บัญชีและการเข้าถึงผ่าน loopback
+
+Atlas ตรวจ bearer ที่เลือกเทียบกับ `ATLAS_API_TOKEN` ก่อนตรวจ token รายบัญชี
+หากตรงกับ legacy token จะใช้ `legacy` ซึ่งมีสิทธิ์ admin และไม่มี account ID
+bearer รายบัญชีที่ถูกต้องใช้ role ปัจจุบันของบัญชี แม้เรียกผ่าน loopback
+role `approver` มีสิทธิ์ `read` สำหรับทรัพยากรทั่วไปทั้ง instance และ
+`approvals.decide` โดยไม่มีสิทธิ์สั่งงานหรือจัดการ workflow
+
+ตาม N1 หากตั้ง `ATLAS_LOOPBACK_NO_AUTH=true` จะมีผลเฉพาะ socket peer
+`127.0.0.1` และ `::1` เฉพาะคำขอที่ไม่มี `Authorization` จึงใช้ `local`
+ซึ่งมีสิทธิ์ admin และไม่มี account ID แม้จะส่ง query token มาด้วย header ที่ว่าง
+ใช้ scheme อื่น ผิดรูปแบบ ส่งซ้ำ หรือยืนยันตัวตนไม่ผ่านด้วยเหตุอื่น ได้รับ HTTP 401
+ระบบยังตรวจ RBAC หลังยืนยันตัวตน เมื่อ bypass ไม่มีผล ระบบให้
+`Bearer ` ที่ไม่ว่างใน header มาก่อน query token ตัวแรกที่ parse ได้ โดยใช้
+query token ได้เฉพาะคำขอ GET ที่ path ลงท้ายด้วย `/events`
+ตาม D2 credential ที่เปรียบเทียบไม่ได้ เช่น bearer หรือ query token ที่ถูกเลือก
+และมีอักขระนอก ASCII ได้รับ HTTP 401 `{"error":"unauthorized"}` ในทุกโหมด
+
+ค่าเริ่มต้นของ bypass คือปิด หากเปิด bypass และใช้ CORS ค่าเริ่มต้นแบบ wildcard
+หน้าเว็บใน browser ของผู้พัฒนาสามารถส่งคำขอ admin โดยไม่มี header ได้
+`local` สามารถสร้างบัญชี admin จริงและใช้เพื่อ override restricted gate ตามกฎที่กำหนด
+การรับประกันสิทธิ์ตัดสิน restricted approval ใน production อยู่ภายใต้เงื่อนไขว่าปิด
+bypass รวมถึงเมื่อวางหลัง proxy หรือ BFF บนเครื่องเดียวกัน
+
 ---
 
 ## 2. ลำดับการ route
@@ -172,6 +196,7 @@ connection ขาดไปพร้อม restart ส่วน workflow run ท�
 | `label` | ข้อความที่แสดงให้ผู้ใช้ |
 | `reason` | เหตุผลที่ต้องอนุมัติ |
 | `choices` | สำหรับจุดตัดสินใจแบบมีตัวเลือก: รายการ `{id, label}` |
+| `approvers` | ตัวเลือก username และ role รวมถึงการตัดผู้ขอออก สำหรับกำหนด restricted gate |
 
 ดู [§13](#13-การตัดสินใจและการอนุมัติโดยผู้ใช้)
 
@@ -509,6 +534,10 @@ internal event สามชนิดยิงโดย Atlas เท่านั�
 trigger event ไล่สถานะ `received` → `started` หรือ `ignored` (เช่น `dedupe_key` ซ้ำ)
 หรือ `failed`
 
+Trigger เก็บ account ID และ username ของผู้สร้าง ณ เวลาสร้าง run ใหม่ที่เริ่มจาก
+trigger มีฟิลด์ `trigger` เพื่อยืนยันข้อมูลดังกล่าว การเริ่มจาก trigger ทุกแบบระบุผู้ขอ
+เป็นระบบ จึงไม่ตัดบัญชีใดออกจากสิทธิ์ตัดสินเพียงเพราะบัญชีนั้นสร้างหรือสั่ง fire trigger
+
 ตัวอย่าง API อยู่ใน [ตัวอย่าง Workflow](workflow-examples.md)
 
 ---
@@ -528,6 +557,23 @@ node `human_gate` คือจุดที่ workflow หยุดรอกา�
 สถานะ approval: `pending` → `approved` | `rejected` | `chosen` (จุดตัดสินใจแบบมีตัวเลือก;
 id ที่เลือกเก็บไว้ที่ `selected_choice`) | `cancelled` (ตั้งให้ approval ที่ยังค้างสถานะ
 `pending` ทุกตัวเมื่อ run ถูกยกเลิก)
+
+หากละ `approvers` ระบบใช้สิทธิ์ตาม role แบบ legacy หากกำหนดไว้ ระบบจับคู่
+`users` และ `roles` กับบัญชี active ที่มีสิทธิ์ตัดสิน แล้วบันทึก ID ต่อการเข้า gate
+แต่ละครั้ง `exclude_requester: true` ตัดบัญชีที่ขอเริ่ม run โดยตรงออก รวมถึงสิทธิ์
+override ของบัญชีดังกล่าว ระบบตรวจสถานะบัญชีและสิทธิ์อีกครั้งเมื่อตัดสิน admin ที่
+active แต่อยู่นอกกลุ่มสามารถ override โดยยืนยันอย่างชัดแจ้งและระบุเหตุผลที่ถูกต้อง
+identity ที่ไม่มี account ID ตัดสิน legacy approval ได้ ผู้ใช้ role approver
+ตัดสินผ่าน API และ admin ทำ override ผ่าน API จนถึง Flow Designer U1
+ส่วน embedded console ยังให้ approver อ่านข้อมูลได้อย่างเดียว
+
+หาก snapshot ว่าง รวมถึงกรณี selector ที่บันทึกไว้ผิดโครงสร้าง restricted approval
+จะคงสถานะ pending เพื่อรอ override จากผู้มีสิทธิ์หรือการยกเลิก run ระบบบันทึก
+audit และ run event เมื่อมี outbound service และกำหนด URL จะสร้าง alert
+`approval_unstaffed` ที่ลงลายเซ็นทันที ผลการตัดสินแสดง account ID, username
+ณ เวลาตัดสิน และวิธีตัดสินใน `decided_via` ส่วนเหตุผล override อยู่ใน audit เท่านั้น
+ดูสัญญา selector ตัวกรองรายการ และการตัดสินใน
+[API reference](specs/api-reference-th.md#10-approvals)
 
 approval ที่ยัง `pending` จะถูกนับอายุ ทุกขั้นใน `policy.approval_overdue_hours` (หรือค่า
 default ของ deployment `ATLAS_APPROVAL_OVERDUE_HOURS`) จะยิง webhook `approval_overdue` ที่

@@ -10,9 +10,20 @@ import re
 import threading
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Callable
 
-from .db import Database, WorkflowCheckpointEvent, WorkflowVersionConflict, now_iso, resolve_in_store
+from .db import (
+    APPROVAL_DECIDER_ROLES,
+    ROLES,
+    ApprovalNotEligible,
+    Database,
+    InvalidOverrideReason,
+    UnstaffedApprovalPark,
+    WorkflowCheckpointEvent,
+    WorkflowVersionConflict,
+    now_iso,
+    resolve_in_store,
+)
 from .jobs import (
     CALLBACK_RETRY_ENVELOPE_SECONDS,
     JOB_EXECUTION_MODES,
@@ -30,6 +41,51 @@ from .workflow_interface import validate_run_input
 
 
 WORKFLOW_EXECUTION_MODES = frozenset({"test", "production"})
+
+
+class InvalidGateApprovers(ValueError):
+    def __init__(self, node_key: str, reason: str):
+        super().__init__(f"invalid_gate_approvers: {node_key}: {reason}")
+        self.reason = reason
+        self.payload = {"error": "invalid_gate_approvers", "node_key": node_key, "reason": reason}
+
+
+def validate_gate_approvers(
+    nodes: list[dict[str, Any]], directory: list[dict[str, Any]] | None = None, *,
+    require_known: bool = False, require_active: bool = False,
+) -> None:
+    """Validate each gate in graph order. A missing directory requests structural checks only."""
+    accounts = {account["username"]: account for account in directory or []}
+    for node in nodes:
+        if node.get("type") != "human_gate" or "approvers" not in node:
+            continue
+        selectors = node["approvers"]
+        node_key = node["id"]
+        if not isinstance(selectors, dict) or selectors.keys() - {"users", "roles", "exclude_requester"}:
+            raise InvalidGateApprovers(node_key, "invalid_shape")
+        users, roles = selectors.get("users", []), selectors.get("roles", [])
+        if not isinstance(selectors.get("exclude_requester", False), bool) or any(
+            not isinstance(values, list)
+            or any(not isinstance(value, str) or not value or value != value.strip() for value in values)
+            or len(values) != len(set(values))
+            for values in (users, roles)
+        ) or not (users or roles) or set(roles) - ROLES:
+            raise InvalidGateApprovers(node_key, "invalid_shape")
+        if set(roles) - APPROVAL_DECIDER_ROLES:
+            raise InvalidGateApprovers(node_key, "role_cannot_decide")
+        if directory is not None:
+            if require_known and any(name not in accounts for name in users):
+                raise InvalidGateApprovers(node_key, "unknown_user")
+            resolved = [accounts[name] for name in users if name in accounts]
+            if require_active and any(account["status"] != "active" for account in resolved):
+                raise InvalidGateApprovers(node_key, "inactive_user")
+            if any(account["role"] not in APPROVAL_DECIDER_ROLES for account in resolved):
+                raise InvalidGateApprovers(node_key, "user_cannot_decide")
+
+
+def approval_webhook_url(definition: dict[str, Any] | None, default: str | None) -> str | None:
+    policy = (definition or {}).get("policy") or {}
+    return policy.get("approval_webhook_url") or default
 
 
 class WorkflowNotRunnable(ValueError):
@@ -504,6 +560,7 @@ class WorkflowRunner:
         max_wait_seconds: float = 3600,
         outbound_allowlist: tuple[str, ...] = (),
         outbound_service: OutboundService | None = None,
+        approval_webhook_default: str | None = None,
     ):
         self.db = db
         self.job_service = job_service
@@ -514,6 +571,7 @@ class WorkflowRunner:
         # workflow_run_completed emission (see _notify_run_completed). None in test harnesses
         # that construct a bare WorkflowRunner — delivery is then simply a no-op.
         self.outbound_service = outbound_service
+        self.approval_webhook_default = approval_webhook_default
         self.trigger_service: WorkflowTriggerService | None = None
         self._threads: dict[str, threading.Thread] = {}
         self._thread_lock = threading.RLock()
@@ -556,6 +614,9 @@ class WorkflowRunner:
         expected_workflow_version: int | None = None,
         hold: bool = False,
         execution_mode: str = "production",
+        *,
+        identity: dict[str, Any] | None = None,
+        _trigger: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         # expected_workflow_version is a DIRECT-START-ONLY guard (never passed by trigger
         # fire — v1 does not add a trigger-side version pin, docs/adr/0002). Loaded and
@@ -588,6 +649,11 @@ class WorkflowRunner:
         validate_run_input(interface, input)
         validate_workflow_graph(graph, policy)
         self._validate_callback_nodes_supported(graph)
+        created_by = "system:internal"
+        if _trigger is not None:
+            created_by = "system:trigger"
+        elif identity is not None:
+            created_by = identity.get("id") or f"system:{identity['username']}"
         run = self._create_run(
             graph,
             policy,
@@ -602,6 +668,8 @@ class WorkflowRunner:
             # so no runner thread can win a race with the state flip. With no started
             # attempt, restart reconciliation leaves it paused.
             state="paused" if hold else "running",
+            created_by=created_by,
+            trigger=_trigger,
         )
         _audit_input_provenance(self.db, run["id"], input)
         if hold:
@@ -846,7 +914,42 @@ class WorkflowRunner:
         self._notify_run_completed(run_id)
         return self.db.get_workflow_run(run_id) or run
 
-    def approve_approval(self, approval_id: str) -> dict[str, Any]:
+    def _approval_override(
+        self, approval_id: str, decision: str, identity: dict[str, Any],
+        read_body: Callable[[], dict[str, Any]] | None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        approval = self.db.get_approval(approval_id, private=True)
+        if approval is None or approval["eligible_user_ids"] is None:
+            return None, None
+        method = self.db.approval_method(approval, identity)
+        if method == "eligible":
+            return None, None
+        if method == "admin_override" and read_body is not None:
+            try:
+                body = read_body()
+            except (ValueError, RecursionError):
+                body = {}
+            if body.get("override") is True:
+                reason = body.get("reason")
+                if isinstance(reason, str):
+                    reason = reason.strip()
+                    if 1 <= len(reason) <= 500:
+                        try:
+                            reason.encode("utf-8")
+                        except UnicodeEncodeError:
+                            pass
+                        else:
+                            return reason, body
+                self.db.audit_approval_denial(approval, identity, decision, invalid_reason=True)
+                raise InvalidOverrideReason()
+        self.db.audit_approval_denial(approval, identity, decision)
+        raise ApprovalNotEligible()
+
+    def approve_approval(
+        self, approval_id: str, *, identity: dict[str, Any] | None = None,
+        read_body: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        reason, _ = self._approval_override(approval_id, "approved", identity or {}, read_body)
         with self._thread_lock:
             approval, run = self._pending_approval_context(approval_id)
             if approval.get("choices"):
@@ -862,7 +965,7 @@ class WorkflowRunner:
                 runtime_node = self.db.get_workflow_node(approval["workflow_node_id"])
                 if not runtime_node or runtime_node["state"] != "waiting_for_human":
                     raise ValueError("approval workflow node is unavailable")
-            approval = self.db.decide_approval(approval_id, "approved")
+            approval = self.db.decide_approval(approval_id, "approved", identity=identity, override_reason=reason)
             self.db.append_workflow_event(
                 run["id"],
                 "approval_approved",
@@ -879,7 +982,17 @@ class WorkflowRunner:
                     self._spawn_thread(run["id"], graph, policy, run.get("input") or {})
         return {"approval": approval, "run": self.db.get_workflow_run(run["id"]) or run}
 
-    def choose_approval(self, approval_id: str, choice: str) -> dict[str, Any]:
+    def choose_approval(
+        self, approval_id: str, choice: str | None = None, *, identity: dict[str, Any] | None = None,
+        read_body: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        reason, body = self._approval_override(approval_id, "chosen", identity or {}, read_body)
+        if read_body is not None:
+            choice = (read_body() if body is None else body).get("choice")
+            if not isinstance(choice, str) or not choice:
+                raise ValueError("choice is required")
+        if choice is None:
+            raise ValueError("choice is required")
         with self._thread_lock:
             approval, run = self._pending_approval_context(approval_id)
             if not approval.get("choices"):
@@ -890,7 +1003,7 @@ class WorkflowRunner:
             runtime_node = self.db.get_workflow_node(approval.get("workflow_node_id") or "")
             if not runtime_node or runtime_node["state"] != "waiting_for_human":
                 raise ValueError("approval workflow node is unavailable")
-            approval = self.db.choose_approval(approval_id, choice)
+            approval = self.db.choose_approval(approval_id, choice, identity=identity, override_reason=reason)
             self.db.append_workflow_event(
                 run["id"], "approval_chosen", {"approval_id": approval_id, "choice": choice}, node_key=approval["node_key"]
             )
@@ -944,10 +1057,14 @@ class WorkflowRunner:
         if not active or not active.is_alive():
             self._spawn_thread(run["id"], graph, policy, run.get("input") or {})
 
-    def reject_approval(self, approval_id: str) -> dict[str, Any]:
+    def reject_approval(
+        self, approval_id: str, *, identity: dict[str, Any] | None = None,
+        read_body: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        reason, _ = self._approval_override(approval_id, "rejected", identity or {}, read_body)
         with self._thread_lock:
             approval, run = self._pending_approval_context(approval_id)
-            approval = self.db.decide_approval(approval_id, "rejected")
+            approval = self.db.decide_approval(approval_id, "rejected", identity=identity, override_reason=reason)
             error = f"human approval rejected at {approval['node_key']}"
             self.db.append_workflow_event(
                 run["id"],
@@ -1007,6 +1124,8 @@ class WorkflowRunner:
         interface: dict[str, Any] | None = None,
         workflow_version: int | None = None,
         state: str = "running",
+        created_by: str = "system:internal",
+        trigger: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return self.db.create_workflow_run(
             {
@@ -1032,7 +1151,9 @@ class WorkflowRunner:
                     "join_states": _initial_join_states(graph),
                 },
                 "started_at": now_iso(),
-            }
+            },
+            created_by=created_by,
+            trigger=trigger,
         )
 
     def _start_background(
@@ -1191,6 +1312,7 @@ class WorkflowRunner:
                 runtime_node = None
                 run_error = None
                 try:
+                    unstaffed_approval_id = None
                     with self._thread_lock:
                         if self._stop_requested(run_id, ready, counters):
                             return self.db.get_workflow_run(run_id) or run
@@ -1240,6 +1362,9 @@ class WorkflowRunner:
                         job = None
                         node_submit: dict[str, Any] | None = None
                         if node_type == "human_gate":
+                            snapshots = {}
+                            if "approvers" in node:
+                                snapshots = self._gate_approval_snapshots(node, run, ready, counters)
                             approval = self.db.create_approval(
                                 {
                                     "run_id": run_id,
@@ -1249,11 +1374,17 @@ class WorkflowRunner:
                                     "label": node.get("label") or f"Approve {node_key}",
                                     "reason": node.get("reason") or "Workflow reached a human gate",
                                     "choices": node.get("choices") or [],
-                                }
+                                },
+                                **snapshots,
                             )
-                            self.db.update_workflow_node(runtime_node["id"], state="waiting_for_human")
-                            self._wait_for_human(run_id, ready, counters, approval)
-                            return self.db.get_workflow_run(run_id) or run
+                            if approval["eligible_user_ids"] == []:
+                                unstaffed_approval_id = approval["id"]
+                                if self._threads.get(run_id) is threading.current_thread():
+                                    self._threads.pop(run_id, None)
+                            else:
+                                self.db.update_workflow_node(runtime_node["id"], state="waiting_for_human")
+                                self._wait_for_human(run_id, ready, counters, approval)
+                                return self.db.get_workflow_run(run_id) or run
                         if node_type in {"worker", "manager"}:
                             # Resolve the worker + build the payload (with {files_dir}) UNDER the
                             # lock (fast), but defer the network push and the submit to AFTER the
@@ -1268,6 +1399,13 @@ class WorkflowRunner:
                                 run, node, input, artifacts, policy, graph, counters, files_dir=files_dir
                             )
                             node_submit = {"payload": payload, "do_push": do_push, "files_dir": files_dir, "pushes": pushes}
+                    if unstaffed_approval_id is not None:
+                        if self.outbound_service is not None:
+                            try:
+                                self.outbound_service.dispatch_pending(f"dlv_apr_{unstaffed_approval_id}_unstaffed")
+                            except Exception:
+                                LOGGER.exception("unstaffed delivery failed for approval %s", unstaffed_approval_id)
+                        return self.db.get_workflow_run(run_id) or run
                     output_artifacts: list[str] = []
                     manager_decision = None
                     if node_submit is not None:
@@ -1430,6 +1568,38 @@ class WorkflowRunner:
                     self._threads.pop(run_id, None)
                 return True
         return False
+
+    def _gate_approval_snapshots(
+        self, node: dict[str, Any], run: dict[str, Any], ready: list[str], counters: dict[str, Any],
+    ) -> dict[str, Any]:
+        selectors = node["approvers"]
+        excluded = None
+        if isinstance(selectors, dict) and selectors.get("exclude_requester") is True:
+            excluded = self.db.get_run_requester_account(run["id"])
+        reason = None
+        eligible = []
+        try:
+            validate_gate_approvers([node])
+        except InvalidGateApprovers as exc:
+            reason = exc.reason
+        else:
+            names, roles = set(selectors.get("users", [])), set(selectors.get("roles", []))
+            eligible = sorted({
+                account["id"] for account in self.db.list_users()
+                if account["status"] == "active" and account["role"] in APPROVAL_DECIDER_ROLES
+                and (account["username"] in names or account["role"] in roles)
+                and account["id"] != excluded
+            })
+        unstaffed = None
+        if not eligible:
+            url = None
+            max_attempts = 0
+            if self.outbound_service is not None:
+                definition = self.db.get_workflow_definition(run.get("workflow_definition_id") or "")
+                url = approval_webhook_url(definition, self.approval_webhook_default)
+                max_attempts = self.outbound_service.settings.max_attempts
+            unstaffed = UnstaffedApprovalPark(ready, counters, reason, url, max_attempts)
+        return {"eligible_user_ids": eligible, "excluded_requester_id": excluded, "unstaffed": unstaffed}
 
     def _wait_for_human(
         self,
@@ -1871,6 +2041,7 @@ class WorkflowRunner:
     ) -> dict[str, Any]:
         if node.get("type") not in {"worker", "manager"}:
             raise ValueError(f"unsupported workflow node type: {node.get('type')}")
+        run = {key: value for key, value in run.items() if key != "trigger"}
         if node.get("type") == "manager":
             prompt = _manager_prompt(graph, node, artifacts, counters, policy, input=input, run=run)
         else:
@@ -2084,7 +2255,7 @@ class WorkflowTriggerService:
             return None
         definition = self.db.get_workflow_definition(run.get("workflow_definition_id") or "")
         policy = (definition or {}).get("policy") or {}
-        url = policy.get("approval_webhook_url") or self.approval_webhook_url
+        url = approval_webhook_url(definition, self.approval_webhook_url)
         thresholds = policy.get("approval_overdue_hours") or list(self.approval_overdue_hours)
         if not url or not thresholds:
             return None
@@ -2130,7 +2301,8 @@ class WorkflowTriggerService:
 
         fired_at = now_iso()
         try:
-            run = self.runner.start_workflow(trigger["workflow_definition_id"], payload)
+            receipt = {key: trigger[key] for key in ("id", "created_by", "created_by_username")}
+            run = self.runner.start_workflow(trigger["workflow_definition_id"], payload, _trigger=receipt)
             event = self.db.append_workflow_trigger_event(trigger_id, "started", payload=payload, run_id=run["id"], dedupe_key=dedupe_key)
             updated = self.db.update_workflow_trigger(
                 trigger_id,

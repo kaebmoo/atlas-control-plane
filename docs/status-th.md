@@ -29,12 +29,14 @@ worker เป็นผู้บังคับใช้
   ที่เริ่มแล้ว
 - **การควบคุมสิทธิ์ตามบทบาท (Role-Based Access Control หรือ RBAC) (GM-06)** — Atlas ตรวจสิทธิ์ในการตัดสิน
   approval การสั่งงาน การจัดการ workflow และทรัพยากร การดำเนินการกับ delivery การอ่าน audit และ usage
-  ตลอดจนการจัดการผู้ใช้และ token ทั้งนี้ admin และ operator ตัดสิน approval ที่ค้างได้ การเข้าถึงด้วย legacy token หรือ
-  loopback bypass ที่เปิดใช้อย่างชัดแจ้งจะยืนยันตัวตนเป็น admin
+  ตลอดจนการจัดการผู้ใช้และ token โดย admin, operator และ approver ตัดสิน approval ได้ตามสิทธิ์ของ gate
+  legacy token ที่ตรงกันใช้ identity `legacy` ส่วน bearer รายบัญชีที่ถูกต้องใช้ role ของบัญชีนั้น
+  เมื่อเปิด bypass เฉพาะคำขอ loopback ที่ไม่มี header จะใช้ `local` หาก header ยืนยันตัวตนไม่ผ่านจะได้รับ HTTP 401
 - **การระบุผู้กระทำใน audit log (GM-07)** — audit record
   ในกรณีที่มีหลักฐานยืนยันจะระบุผู้ใช้ตามบริบทของคำขอที่ผ่านการยืนยันตัวตน ได้แก่ การสร้าง run,
   pause, resume ตามปกติ, cancel พร้อม ID ของ approval ที่ถูกยกเลิก การตัดสิน approval
-  การอนุญาตให้ retry ระหว่าง recovery และผลทดสอบ approval webhook ส่วนต่อประสานโปรแกรมประยุกต์
+  การ override และการปฏิเสธคำขอ การอนุญาตให้ retry ระหว่าง recovery และผลทดสอบ approval webhook
+  ข้อมูลยืนยันการตัดสินแสดง account ID, username ณ เวลาตัดสิน และวิธีตัดสิน ส่วนต่อประสานโปรแกรมประยุกต์
   (Application Programming Interface หรือ API) ไม่มีช่องทางให้แก้ไขหรือลบ audit row
   ข้อจำกัดด้านความครอบคลุมและการระบุผู้กระทำอยู่ในหัวข้อถัดไป
 - **การตรวจพบการแก้ไข audit log (GM-08)** — Atlas ตรวจพบการเปลี่ยนแปลงที่ทำให้ audit chain ไม่สอดคล้องกัน
@@ -53,6 +55,10 @@ worker เป็นผู้บังคับใช้
 - **Worker callback (GM-12)** — โหมด callback ต้องใช้ credential แบบ Hash-based Message Authentication
   Code (HMAC) ซึ่งผูกกับ job และเวลาหมดอายุ credential ที่ถูกต้องยืนยันได้เพียงว่าผู้ส่งถือ credential นั้น
   ส่วนเนื้อหาของผลลัพธ์เป็นข้อมูลที่ worker รายงาน
+- **ผู้อนุมัติประจำ gate (GM-17, `enforced-atlas`)** — gate ที่กำหนดผู้อนุมัติจะบันทึก account ID
+  ที่มีสิทธิ์เมื่อเข้า gate แต่ละครั้ง และตรวจสถานะบัญชีกับสิทธิ์ตัดสินปัจจุบัน admin ที่อยู่นอกกลุ่ม
+  ต้องระบุว่าต้องการ override พร้อมเหตุผล ผู้ขอที่ถูกตัดออกไม่มีสิทธิ์ override ส่วน legacy approval
+  ใช้สิทธิ์ตาม role การรับประกันด้านความปลอดภัยนี้อยู่ภายใต้เงื่อนไขว่าปิด loopback bypass
 - **การตรวจสถาปัตยกรรมแบบ silo (GM-22)** — ชุดตรวจของ repository บังคับให้ซอร์สโค้ด Python ใน Atlas core
   ไม่มี `tenant_id` การแยก deployment ของแต่ละ tenant เป็นหน้าที่ของผู้ดูแลระบบ (GM-13)
 - **เครื่องมือสำหรับใช้คีย์ของตนเอง (Bring Your Own Key หรือ BYOK) (GM-23)** —
@@ -119,9 +125,6 @@ worker เป็นผู้บังคับใช้
   โดยอัตโนมัติ Atlas ใช้ gate ระหว่าง node ของ workflow เท่านั้น package
   ที่จำกัดสิทธิ์เท่าที่จำเป็นช่วยลดความเสี่ยง และยังไม่มี protocol สำหรับอนุมัติการเรียก tool
   รายครั้งจากระยะไกล
-- **ผู้อนุมัติประจำ gate (GM-17)** — admin หรือ operator ทุกคนตัดสิน approval ที่ค้างได้ทุก gate RBAC
-  จำกัดบทบาทที่มีสิทธิ์ตัดสินใจ (GM-06) และ audit log บันทึกผู้ตัดสินใจ (GM-07)
-  การกำหนดผู้มีสิทธิ์ตัดสินใจเป็นราย gate เป็นงานในอนาคต
 - **การบังคับใช้ gate สำหรับ worker ที่มีสิทธิ์สูง (GM-18)** — workflow ที่ไม่มี gate, ad-hoc job หรือ
   handoff สามารถส่งงานไปยัง worker ดังกล่าวได้ gate ควบคุมเส้นทางใน graph ที่กำหนดได้
   การบังคับใช้กับทุกเส้นทางการส่งงานเป็นงานในอนาคต

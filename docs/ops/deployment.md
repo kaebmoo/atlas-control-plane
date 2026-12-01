@@ -159,6 +159,28 @@ proxy accepts a connection from. Keep `ATLAS_LOOPBACK_NO_AUTH=false` (the
 default, and what `scripts/run-prod.sh` enforces) whenever a reverse proxy —
 or anything else — sits in front of Atlas.
 
+**Development with the bypass on (G1, ADR 0003).** Only a loopback request with *no*
+`Authorization` header is the built-in `local` admin. A presented bearer is authenticated
+first: a valid account token keeps its own role (so requester attribution and gate
+approvers work locally), a valid `ATLAS_API_TOKEN` is `legacy`, and any header that fails
+authentication — stale, malformed, empty, duplicate, or a non-Bearer scheme such as a
+proxy's or tunnel's `Basic` — gets `401 {"error":"unauthorized"}` instead of silently
+running as `local`. `local` and `legacy` cannot decide a human gate that has `approvers`.
+With the default wildcard CORS any page in the developer's browser can make headerless
+requests, so under the bypass restricted gates serve attribution and UX only; the
+guarantee holds in production with the bypass off.
+
+After a **dev DB reset** the embedded console still holds the old token:
+
+1. Its next shared API call gets 401, clears the stored token and opens the sign-in form.
+   Both polling loops pause while the form is visible.
+2. If the reset DB has no accounts, the form cannot sign anyone in. Reload the page: with
+   the token cleared the console enters headerless as `local`.
+3. To work as a real account under the bypass, sign out from `local`, then sign in.
+4. Artifact/usage/audit downloads and the live job stream call `fetch` directly and do not
+   clear the token; they show `HTTP 401` and `stream failed (401)` until you reload or
+   sign in again.
+
 Atlas uses the direct TCP peer IP for its pre-password login limit and deliberately
 does **not** trust `X-Forwarded-For`; configure a separate public-edge rate limit
 at the proxy/WAF. The Atlas limiter is a bounded in-memory second layer and resets

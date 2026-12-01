@@ -15,6 +15,63 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
+GATE_APPROVER_COLUMNS = {
+    "approvals": {"eligible_user_ids", "excluded_requester_id", "decided_by", "decided_by_username", "decided_via"},
+    "workflow_runs": {"created_by", "trigger_id", "trigger_created_by", "trigger_created_by_username"},
+    "workflow_triggers": {"created_by", "created_by_username"},
+}
+
+
+def check_gate_approvers_migration(path: Path) -> None:
+    stamp = "2026-01-01T00:00:00Z"
+    with sqlite3.connect(path) as raw:
+        raw.row_factory = sqlite3.Row
+        raw.execute("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+        for version, step in enumerate(MIGRATIONS[:18], start=1):
+            if callable(step):
+                step(raw)
+            else:
+                raw.executescript(step)
+            raw.execute("INSERT INTO schema_version VALUES (?, ?)", (version, stamp))
+        raw.execute(
+            "INSERT INTO workflow_definitions(id, name, graph, created_at, updated_at) VALUES ('wfd_old', 'Old', '{}', ?, ?)",
+            (stamp, stamp),
+        )
+        raw.execute(
+            "INSERT INTO workflow_runs(id, name, state, created_at, updated_at) VALUES ('wfr_old', 'Old', 'succeeded', ?, ?)",
+            (stamp, stamp),
+        )
+        raw.execute(
+            "INSERT INTO approvals(id, run_id, node_key, approval_key, state, created_at, updated_at) "
+            "VALUES ('apr_old', 'wfr_old', 'review', 'historical', 'approved', ?, ?)",
+            (stamp, stamp),
+        )
+        raw.execute(
+            "INSERT INTO workflow_triggers(id, workflow_definition_id, name, type, created_at, updated_at) "
+            "VALUES ('wtr_old', 'wfd_old', 'Old', 'manual', ?, ?)",
+            (stamp, stamp),
+        )
+        raw.execute(
+            "INSERT INTO workflow_trigger_events(id, trigger_id, run_id, state, created_at) "
+            "VALUES ('wte_old', 'wtr_old', 'wfr_old', 'started', ?)", (stamp,),
+        )
+        before = {table: _columns(raw, table) for table in GATE_APPROVER_COLUMNS}
+    raw.close()
+    db = Database(path)
+    with db.connect() as conn:
+        for table, added in GATE_APPROVER_COLUMNS.items():
+            assert _columns(conn, table) - before[table] == added
+            columns = [row for row in conn.execute(f"PRAGMA table_info({table})") if row["name"] in added]
+            assert all(row["type"] == "TEXT" and row["notnull"] == 0 and row["dflt_value"] is None for row in columns)
+            assert not (added & {row["from"] for row in conn.execute(f"PRAGMA foreign_key_list({table})")})
+            old = conn.execute(f"SELECT * FROM {table}").fetchone()
+            assert all(old[name] is None for name in added), (table, dict(old))
+        MIGRATIONS[18](conn)
+        assert conn.execute("SELECT COUNT(*) FROM schema_version WHERE version = 19").fetchone()[0] == 1
+    assert "trigger" not in db.get_workflow_run("wfr_old")
+    assert db.verify_audit_chain()["ok"]
+
+
 def main() -> None:
     with TemporaryDirectory() as tmp:
         # 1. Fresh DB initializes to the final schema_version with all columns.
@@ -28,6 +85,8 @@ def main() -> None:
             assert {"expires_at", "purpose"} <= _columns(conn, "api_tokens")
             assert "interface" in _columns(conn, "workflow_definitions")
             assert {"interface_snapshot", "workflow_version_snapshot"} <= _columns(conn, "workflow_runs")
+            for table, columns in GATE_APPROVER_COLUMNS.items():
+                assert columns <= _columns(conn, table)
             rows = conn.execute("SELECT version FROM schema_version ORDER BY version").fetchall()
         assert [r[0] for r in rows] == list(range(1, SCHEMA_VERSION + 1)), rows
 
@@ -155,6 +214,7 @@ def main() -> None:
         assert definition is not None and definition.get("interface") is None, definition
         run = migrated_interface.get_workflow_run("wfr_legacy")
         assert run is not None and run.get("interface_snapshot") is None and run.get("workflow_version_snapshot") is None, run
+        check_gate_approvers_migration(Path(tmp) / "legacy-gates.sqlite")
 
     print("migrations check ok")
 

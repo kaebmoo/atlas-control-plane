@@ -29,12 +29,14 @@ explicitly names the worker as the enforcer.
   place.
 - **Role-based access control (RBAC) (GM-06).** Atlas checks roles for approval decisions, execution,
   workflow and resource management, delivery operations, audit and usage reads, and access
-  administration. Admins and operators can decide pending gates. Legacy token access and the explicitly
-  enabled loopback bypass authenticate as admin.
+  administration. Admin, operator and approver can decide approvals subject to gate eligibility.
+  A matching legacy token uses `legacy`, and a valid account bearer keeps its role. Only headerless
+  loopback uses `local` when the bypass is enabled. A failed header there gets HTTP 401.
 - **Audit attribution (GM-07).** Under the authenticated request's actor context, checked audit records
   carry the acting user. This includes run creation, pause, ordinary resume, cancel with the IDs of the
-  approvals cancelled, approval decisions, recovery-retry authorization, and approval-webhook probe
-  outcomes. The application programming interface (API) exposes no audit-row edit or delete operation.
+  approvals cancelled, approval decisions, override and denial attempts, recovery-retry authorization,
+  and approval-webhook probe outcomes. Decision receipts show the account ID, decision-time username
+  and method. The application programming interface (API) exposes no audit-row edit or delete operation.
   Coverage and attribution limits are listed below.
 - **Tamper-evident audit (GM-08).** Atlas detects changes that leave the audit chain internally
   inconsistent. A consistent rewrite passes local verification because the chain is unkeyed.
@@ -52,6 +54,10 @@ explicitly names the worker as the enforcer.
 - **Worker callbacks (GM-12).** Callback mode requires a per-job Hash-based Message Authentication Code
   (HMAC) credential tied to the job and expiry. A valid credential authenticates its holder. The result
   content remains a worker assertion.
+- **Assigned gate approvers (GM-17, `enforced-atlas`).** A configured gate saves eligible account
+  IDs per visit and checks current account status and decision permission. An out-of-set admin must
+  opt in to override and give a reason. An excluded requester cannot override. Legacy approvals follow
+  role permissions. This security guarantee assumes the loopback bypass is off.
 - **Silo architecture check (GM-22).** The repository gate enforces the absence of `tenant_id` in Atlas
   core Python source. Tenant deployment separation is an operator responsibility (GM-13).
 - **Bring Your Own Key (BYOK) helper (GM-23).** The helper writes a model key to a worker environment
@@ -114,9 +120,6 @@ explicitly names the worker as the enforcer.
 - **Human approval of individual tool calls (GM-16).** The thClaws HTTP agent uses automatic approval.
   Atlas gates apply between workflow nodes. Dedicated least-privilege packages reduce exposure, with no
   remote per-tool approval protocol.
-- **Assigned gate approvers (GM-17).** Any admin or operator can decide any pending gate. RBAC limits
-  which roles can decide (GM-06), and the audit log records the decision actor (GM-07). Per-gate
-  eligibility is future work.
 - **Mandatory gates for privileged workers (GM-18).** A workflow without a gate, an ad-hoc job, or a
   handoff can reach such a worker. A gate can protect a path in a specific graph. A dispatch-wide
   requirement is future work.

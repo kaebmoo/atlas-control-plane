@@ -431,6 +431,20 @@ def check_approval_overdue_contract() -> list[str]:
     return problems
 
 
+def check_approval_unstaffed_openapi() -> list[str]:
+    """Pin the new webhook and its schema independently of the overdue v1 contract."""
+    spec = (DOCS / "specs" / "openapi.yaml").read_text(encoding="utf-8")
+    webhooks = spec.partition("\nwebhooks:\n")[2].partition("\ncomponents:\n")[0]
+    problems = []
+    if not ("  approvalUnstaffed:\n" in webhooks and "    ApprovalUnstaffedEvent:\n" in spec
+            and "'#/components/schemas/ApprovalUnstaffedEvent'" in webhooks):
+        problems.append("openapi.yaml lost the approval_unstaffed webhook or ApprovalUnstaffedEvent schema")
+    for name in ("api-reference-en.md", "api-reference-th.md", "input-adapter-contract.md"):
+        if "approval_unstaffed.v2" not in (DOCS / "specs" / name).read_text(encoding="utf-8"):
+            problems.append(f"{name} lost the approval_unstaffed contract-v1 marker")
+    return problems
+
+
 def main() -> None:
     tracked = _tracked_files()
     problems = (
@@ -442,6 +456,7 @@ def main() -> None:
         + check_workflow_examples_validate()
         + check_openapi_counts()
         + check_approval_overdue_contract()
+        + check_approval_unstaffed_openapi()
         + check_status_heading_parity()
         + check_status_section_numbers()
         + check_status_guarantee_ids()
