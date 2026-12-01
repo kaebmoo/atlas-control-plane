@@ -95,9 +95,9 @@ callback job that never reports back is failed by a reaper after
 `ATLAS_CALLBACK_TIMEOUT_SECONDS`. An Atlas restart does **not** fail
 callback-pending jobs — they are still running remotely and finish via their
 late callback (or the reaper) — unlike stream jobs, whose connection dies with
-the restart. Workflow runs are unchanged: a run interrupted mid-node still
-parks as `recovery_required` (the recovery entry marks the node's job
-`callback_pending`, and its result still lands on the job row).
+the restart. A workflow run interrupted mid-node moves to `recovery_required`,
+including when the run was paused. The recovery entry marks the node's job
+`callback_pending`, and its result still lands on the job row.
 Details: [API reference §6](specs/api-reference-en.md).
 
 ---
@@ -107,16 +107,20 @@ Details: [API reference §6](specs/api-reference-en.md).
 | State | Meaning |
 | --- | --- |
 | `running` | Executing nodes |
-| `paused` | Paused by an operator; resume continues without repeating done nodes |
+| `paused` | Paused by an operator or created on hold. After restart, a run with no interrupted worker or manager attempt stays paused |
 | `waiting_for_human` | Blocked on a human gate |
-| `recovery_required` | Atlas restarted mid-run; interrupted nodes need manual retry |
+| `recovery_required` | Restart recovery needs explicit retry authorization, including when a paused run had an in-flight worker or manager node |
 | `succeeded` | All reachable nodes finished |
 | `failed` | A node failed or a guard tripped |
 | `cancelled` | Cancelled by an operator |
 
-After a restart, interrupted worker/manager nodes are **not** retried
-automatically — use **Retry interrupted** only after reviewing duplicate
-side-effect risk. A run lifecycle diagram is in the
+After a restart, use **Retry interrupted** to authorize a new job for an
+interrupted worker or manager node after reviewing the risk of duplicate side
+effects. A finished job still counts as interrupted if the workflow attempt
+is still marked running for an incomplete node. Atlas commits a successful
+node attempt, its outgoing edges and events, and its queue advance together.
+A paused run with no interrupted attempts stays paused and resumes from the
+saved queue. A run lifecycle diagram is in the
 [web guide §7](guides/web-user-guide-en.md#7-monitor-workflow-operations).
 
 ---

@@ -1368,7 +1368,13 @@ paths:
       tags: [Workflow Runs]
       operationId: resumeWorkflowRun
       summary: Resume a paused run or authorize recovery retry
-      description: An ordinary resume is audited as `workflow_run.resumed`.
+      description: |
+        A run paused with an in-flight worker or manager node moves to `recovery_required`
+        on Atlas restart. Resuming from `recovery_required` requires `retry_interrupted: true`.
+        A plain resume in that state returns 400 with the error
+        "workflow run requires explicit retry_interrupted authorization".
+        Atlas saves successful node outcomes and their queue advances together.
+        An ordinary resume is audited as `workflow_run.resumed`.
       requestBody:
         content:
           application/json:
@@ -1389,6 +1395,7 @@ paths:
       description: >-
         A state change is audited as `workflow_run.cancelled`, including the IDs of
         pending approvals cancelled by the request in `details.cancelled_approval_ids`.
+        Cancellation is also requested for active jobs linked to interrupted attempts.
       responses:
         '200': {$ref: '#/components/responses/RunResponse'}
         default: {$ref: '#/components/responses/Error'}

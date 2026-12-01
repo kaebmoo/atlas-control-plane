@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Restart recovery of paused runs** (plan stage B1): a run paused while a worker or
+  manager node was in flight no longer re-dispatches that node on a plain resume after an
+  Atlas restart. Startup reconciliation moves it to `recovery_required`, and a plain
+  `POST /api/workflow-runs/{run_id}/resume` returns the existing 400 asking for
+  `retry_interrupted`. Clean pauses and held runs resume as before.
+- **Atomic node checkpoint**: a node's terminal outcome, its events and edges, and the
+  run's queue and counters are now committed in one transaction, so a crash can no longer
+  leave a finished node at the head of the queue to be dispatched again.
+- **Completion webhook reconciliation**: a completion delivery lost in a crash is now
+  re-created on the next start even when the run already has other delivery rows (for
+  example an approval reminder). On upgrade, runs affected by the old behavior receive
+  their missing completion webhook at first start.
+- Cancelling a run in `recovery_required` now also cancels the still-running jobs of its
+  interrupted nodes. Shutdown stops and waits for startup outbound reconciliation.
+
 ### Added
 
 - **Three proposed ADRs** (plan stage ADR; `Status: Proposed`, no code):

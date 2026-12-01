@@ -120,13 +120,11 @@ internal trigger fan-out already happens) and add delivery as a failure-isolated
   the deliveries/runs tables directly (not a capped run scan): **every** `pending` delivery is
   resumed regardless of run age. For a completed run that requested a webhook,
   startup also tries to create and send a completion delivery lost before
-  insertion. The completion-delivery reconciliation gap occurs because
-  `Database.runs_missing_webhook_delivery` joins on run ID alone, so an existing
-  `approval_overdue` reminder masks a missing completion row.
-  [Stage B1](governance-proof-plan.md#5-definition-of-done-per-stage)
-  is scheduled to make that scan distinguish completion rows from event
-  deliveries. The existing deterministic ID lets receivers deduplicate these
-  Atlas-side notifications.
+  insertion. The scan joins on run ID and a SQL NULL `deliveries.payload`,
+  which identifies completion rows. Event rows such as `approval_overdue`
+  carry a frozen payload, so a run with only a reminder row still gets its
+  completion delivery. The deterministic completion ID lets receivers
+  deduplicate retries and lets repeated reconciliation reuse the same row.
 - **Endpoints (additive, RBAC-guarded):**
   `GET /api/deliveries?run_id=&status=` (operator/auditor);
   `POST /api/deliveries/{id}/retry` (operator; bounded);

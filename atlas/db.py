@@ -14,7 +14,7 @@ import warnings
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, NamedTuple
 
 from .auth import generate_api_token, hash_api_token, hash_password, verify_password
 
@@ -40,6 +40,13 @@ _AUDIT_TEXT_FIELDS = ("action", "actor", "resource_type", "resource_id", "detail
 
 class WorkflowVersionConflict(ValueError):
     """A conditional workflow-definition save saw a newer persisted version."""
+
+
+class WorkflowCheckpointEvent(NamedTuple):
+    event_type: str
+    payload: dict[str, Any]
+    node_key: str | None = None
+    edge: tuple[str, str, dict[str, Any]] | None = None
 
 
 def now_iso() -> str:
@@ -1559,16 +1566,45 @@ class Database:
             rows = conn.execute(sql, params).fetchall()
         return [row_to_dict(row) or {} for row in rows]
 
+    def list_workflow_runs_for_reconciliation(self) -> list[dict[str, Any]]:
+        # Terminal history must never push a paused or active run out of the startup scan.
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM workflow_runs WHERE state IN ('queued', 'running', 'paused') ORDER BY created_at DESC"
+            ).fetchall()
+        return [row_to_dict(row) or {} for row in rows]
+
+    def mark_workflow_recovery_required(
+        self, run_id: str, counters: dict[str, Any], recovery: dict[str, Any], node_errors: dict[str, str],
+    ) -> None:
+        """Commit the run, attempt markers, and evidence together so a second crash can
+        never leave a paused run with its in-flight evidence already marked interrupted."""
+        now = now_iso()
+        with self._lock, self.connect() as conn:
+            conn.execute(
+                "UPDATE workflow_runs SET state = 'recovery_required', counters = ?, error = ?, updated_at = ? WHERE id = ?",
+                (encode_json(counters), recovery["reason"], now, run_id),
+            )
+            conn.executemany(
+                "UPDATE workflow_nodes SET state = 'interrupted', error = ?, updated_at = ? WHERE id = ?",
+                [(error, now, node_id) for node_id, error in node_errors.items()],
+            )
+            self._append_workflow_event(conn, run_id, "recovery_required", recovery, None, now)
+            self._append_audit(conn, "workflow.recovery_required", "workflow_run", run_id, recovery, created_at=now)
+
     def update_workflow_run(self, run_id: str, **fields: Any) -> None:
         if not fields:
             return
+        with self._lock, self.connect() as conn:
+            self._update_workflow_run(conn, run_id, fields)
+
+    def _update_workflow_run(self, conn: sqlite3.Connection, run_id: str, fields: dict[str, Any]) -> None:
         for key in ("input", "current_nodes", "counters"):
             if key in fields:
                 fields[key] = encode_json(fields[key])
         fields["updated_at"] = now_iso()
         assignments = _set_clause(fields)
-        with self._lock, self.connect() as conn:
-            conn.execute(f"UPDATE workflow_runs SET {assignments} WHERE id = ?", list(fields.values()) + [run_id])  # nosec B608
+        conn.execute(f"UPDATE workflow_runs SET {assignments} WHERE id = ?", list(fields.values()) + [run_id])  # nosec B608
 
     def finalize_workflow_run(
         self, run_id: str, state: str, allowed_from: tuple[str, ...] | None = None,
@@ -1607,6 +1643,22 @@ class Database:
                     details["cancelled_approval_ids"] = self._cancel_pending_approvals(conn, run_id, now)
                 self._append_audit(conn, audit_action, "workflow_run", run_id, details)
             return True
+
+    def finish_workflow_run(
+        self, run_id: str, state: str, counters: dict[str, Any], error: str | None,
+        allowed_from: tuple[str, ...] = ("running",), *, conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        """Finish a run. A checkpoint passes its writer transaction after checking the source state."""
+        fields: dict[str, Any] = {"current_nodes": [], "counters": counters, "error": error, "finished_at": now_iso()}
+        payload = {"state": state, "error": error}
+        if conn is not None:
+            self._update_workflow_run(conn, run_id, {"state": state, **fields})
+            self._append_workflow_event(conn, run_id, "run_finished", payload, None, now_iso())
+        else:
+            if not self.finalize_workflow_run(run_id, state, allowed_from=allowed_from, **fields):
+                return False
+            self.append_workflow_event(run_id, "run_finished", payload)
+        return True
 
     def create_workflow_node(self, payload: dict[str, Any]) -> dict[str, Any]:
         node_id = payload.get("id") or new_id("wfn")
@@ -1654,38 +1706,42 @@ class Database:
     def update_workflow_node(self, node_id: str, **fields: Any) -> None:
         if not fields:
             return
+        with self._lock, self.connect() as conn:
+            self._update_workflow_node(conn, node_id, fields)
+
+    def _update_workflow_node(self, conn: sqlite3.Connection, node_id: str, fields: dict[str, Any]) -> None:
         for key in ("input_artifacts", "output_artifacts"):
             if key in fields:
                 fields[key] = encode_json(fields[key])
         fields["updated_at"] = now_iso()
         assignments = _set_clause(fields)
-        with self._lock, self.connect() as conn:
-            conn.execute(f"UPDATE workflow_nodes SET {assignments} WHERE id = ?", list(fields.values()) + [node_id])  # nosec B608
-            if fields.get("job_id"):
-                # This is THE node→job link moment. A fast job (T3 callback, or an instant
-                # stream worker) can terminal-ize and write its idempotent usage row BEFORE
-                # this link exists, leaving run_id/node_key NULL forever — so repair that
-                # attribution here, in the same transaction as the link. Jobs finishing
-                # AFTER the link resolve context normally; between the two, every ordering
-                # is covered. Only NULL attribution is touched — amounts never change.
-                node = conn.execute("SELECT run_id, node_key FROM workflow_nodes WHERE id = ?", (node_id,)).fetchone()
-                if node:
-                    conn.execute(
-                        "UPDATE usage_events SET run_id = ?, node_key = ? WHERE job_id = ? AND run_id IS NULL",
-                        (node["run_id"], node["node_key"], fields["job_id"]),
-                    )
+        conn.execute(f"UPDATE workflow_nodes SET {assignments} WHERE id = ?", list(fields.values()) + [node_id])  # nosec B608
+        if fields.get("job_id"):
+            # A job can finish and meter before the node→job link exists. Repair only
+            # NULL attribution in the same transaction as the link.
+            node = conn.execute("SELECT run_id, node_key FROM workflow_nodes WHERE id = ?", (node_id,)).fetchone()
+            if node:
+                conn.execute(
+                    "UPDATE usage_events SET run_id = ?, node_key = ? WHERE job_id = ? AND run_id IS NULL",
+                    (node["run_id"], node["node_key"], fields["job_id"]),
+                )
 
     def append_workflow_edge(self, run_id: str, from_node: str, to_node: str, condition_result: Any = None) -> dict[str, Any]:
+        with self._lock, self.connect() as conn:
+            return self._append_workflow_edge(conn, run_id, from_node, to_node, condition_result)
+
+    def _append_workflow_edge(
+        self, conn: sqlite3.Connection, run_id: str, from_node: str, to_node: str, condition_result: Any,
+    ) -> dict[str, Any]:
         edge_id = new_id("wfe")
         created_at = now_iso()
-        with self._lock, self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO workflow_edges(id, run_id, from_node, to_node, condition_result, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (edge_id, run_id, from_node, to_node, encode_json(condition_result or {}), created_at),
-            )
+        conn.execute(
+            """
+            INSERT INTO workflow_edges(id, run_id, from_node, to_node, condition_result, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (edge_id, run_id, from_node, to_node, encode_json(condition_result or {}), created_at),
+        )
         return {
             "id": edge_id,
             "run_id": run_id,
@@ -1694,6 +1750,29 @@ class Database:
             "condition_result": condition_result or {},
             "created_at": created_at,
         }
+
+    def checkpoint_workflow_node(
+        self, run_id: str, node_id: str, node_fields: dict[str, Any],
+        events: list[WorkflowCheckpointEvent], current_nodes: list[str], counters: dict[str, Any],
+        *, run_error: str | None = None,
+    ) -> bool:
+        """Publish a visit and its queue together. Return whether this ended the run."""
+        with self._lock, self.connect() as conn:
+            self._update_workflow_node(conn, node_id, node_fields)
+            for event in events:
+                if event.edge:
+                    self._append_workflow_edge(conn, run_id, *event.edge)
+                self._append_workflow_event(conn, run_id, event.event_type, event.payload, event.node_key, now_iso())
+            row = conn.execute("SELECT state FROM workflow_runs WHERE id = ?", (run_id,)).fetchone()
+            if not row or row["state"] in RUN_TERMINAL_STATES:
+                return False
+            if run_error is None:
+                self._update_workflow_run(conn, run_id, {"current_nodes": current_nodes, "counters": counters})
+                return False
+            if row["state"] != "running":
+                # A stop-on-failure visit that failed while paused is retried on plain resume.
+                return False
+            return self.finish_workflow_run(run_id, "failed", counters, run_error, conn=conn)
 
     def list_workflow_edges(self, run_id: str) -> list[dict[str, Any]]:
         with self.connect() as conn:
@@ -1712,18 +1791,7 @@ class Database:
     ) -> dict[str, Any]:
         created_at = now_iso()
         with self._lock, self.connect() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM workflow_events WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
-            seq = int(row["next_seq"])
-            conn.execute(
-                """
-                INSERT INTO workflow_events(run_id, seq, event_type, node_key, payload, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (run_id, seq, event_type, node_key, encode_json(payload or {}), created_at),
-            )
+            seq = self._append_workflow_event(conn, run_id, event_type, payload, node_key, created_at)
         return {
             "run_id": run_id,
             "seq": seq,
@@ -1732,6 +1800,24 @@ class Database:
             "payload": payload or {},
             "created_at": created_at,
         }
+
+    def _append_workflow_event(
+        self, conn: sqlite3.Connection, run_id: str, event_type: str, payload: Any,
+        node_key: str | None, created_at: str,
+    ) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM workflow_events WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        seq = int(row["next_seq"])
+        conn.execute(
+            """
+            INSERT INTO workflow_events(run_id, seq, event_type, node_key, payload, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, seq, event_type, node_key, encode_json(payload or {}), created_at),
+        )
+        return seq
 
     def list_workflow_events(self, run_id: str, limit: int = 500) -> list[dict[str, Any]]:
         with self.connect() as conn:
@@ -2384,7 +2470,7 @@ class Database:
 
     def runs_missing_webhook_delivery(self) -> list[str]:
         """IDs of terminal runs whose `_meta.reply` asked for webhook delivery but that have NO
-        delivery row at all (a crash between run finalization and delivery creation). json_extract
+        completion delivery row (a crash between run finalization and delivery creation). json_extract
         filters to only the webhook runs in one indexed-ish pass, so this is complete without
         loading every run's input into Python or capping the scan.
         ponytail: full table scan on json_extract; add a persisted webhook-intent flag + index
@@ -2393,7 +2479,7 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT r.id FROM workflow_runs r
-                LEFT JOIN deliveries d ON d.run_id = r.id
+                LEFT JOIN deliveries d ON d.run_id = r.id AND d.payload IS NULL
                 WHERE r.state IN ('succeeded', 'failed')
                   AND d.id IS NULL
                   AND json_extract(r.input, '$._meta.reply.mode') = 'webhook'

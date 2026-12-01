@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
+import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from atlas.app import AtlasHandler, AtlasRuntime
+from atlas.config import Config
 from atlas.db import Database, now_iso
 from atlas.router import Router
 from atlas.workflows import (
@@ -132,6 +141,10 @@ def main() -> None:
     check_human_gates()
     check_hardening()
     check_recovery()
+    check_terminal_checkpoint_recovery()
+    check_terminal_checkpoint_write_error()
+    check_cancel_racing_terminal_checkpoint()
+    check_paused_failed_job_retry()
     check_trigger_chain_guard()
     print("workflow validation/render check ok")
 
@@ -227,6 +240,25 @@ def check_joins_and_fan_out() -> None:
         any_events = [(event["event_type"], event["node_key"]) for event in db.list_workflow_events(any_run["id"])]
         assert any_events.index(("node_started", "done")) < any_events.index(("node_started", "right"))
         assert any_run["counters"]["join_states"]["join"]["state"] == "succeeded"
+
+        loop = WorkflowRunner(db, FakeJobService(db, worker["id"]), poll_interval_seconds=0).run_graph({
+            "start": "left",
+            "nodes": [nodes[1], dict(nodes[3], mode="any")],
+            "edges": [
+                {"from": "left", "to": "join"},
+                {"from": "join", "to": "join", "condition": {
+                    "type": "max_iterations_below", "node": "join", "max": 2,
+                }},
+            ],
+        })
+        assert loop["state"] == "succeeded"
+        assert [
+            e["payload"]["join"] for e in db.list_workflow_events(loop["id"])
+            if e["event_type"] == "node_succeeded" and e["node_key"] == "join"
+        ] == [
+            {"mode": "any", "state": "succeeded", "upstream_nodes": ["left", "join"], "completed_upstreams": [upstream]}
+            for upstream in ("left", "join")
+        ]
 
         duplicate_jobs = FakeJobService(db, worker["id"])
         duplicate_run = WorkflowRunner(db, duplicate_jobs, poll_interval_seconds=0).run_graph(
@@ -679,8 +711,32 @@ def check_budget_and_failure_policy() -> None:
             ],
         }
         stop_jobs = SelectiveFailJobService(db, worker["id"], {"left"})
-        stopped = WorkflowRunner(db, stop_jobs, poll_interval_seconds=0).run_graph(fanout)
+        stop_runner = WorkflowRunner(db, stop_jobs, poll_interval_seconds=0)
+        notify = Mock()
+        stop_runner.trigger_service = SimpleNamespace(fire_internal=notify)
+        stopped = stop_runner.run_graph(fanout)
         assert stopped["state"] == "failed" and stop_jobs.prompts == ["root", "left"]
+        assert stopped["finished_at"] and stopped["current_nodes"] == []
+        assert stopped["counters"]["jobs_started"] == 2
+        assert stopped["counters"]["node_counts"] == {"root": 1, "left": 1}
+        assert stopped["counters"]["completed_nodes"] == ["root"]
+        left = next(node for node in db.list_workflow_nodes(stopped["id"]) if node["node_key"] == "left")
+        error = f"workflow node left job {left['job_id']} ended as failed"
+        assert stopped["error"] == left["error"] == error
+        notify.assert_called_once_with(
+            "workflow_run_completed",
+            {"run_id": stopped["id"], "workflow_definition_id": None, "state": "failed", "error": error, "_trigger_chain": []},
+            f"workflow_run_completed:{stopped['id']}:failed",
+        )
+        assert [
+            e["payload"] for e in db.list_workflow_events(stopped["id"]) if e["event_type"] == "run_finished"
+        ] == [{"state": "failed", "error": error}]
+        usage_events = [
+            row for row in db.list_usage_events() if row["kind"] == "workflow_run" and row["run_id"] == stopped["id"]
+        ]
+        assert len(usage_events) == 1, usage_events
+        usage = usage_events[0]
+        assert usage["status"] == "failed" and usage["metadata"]["measures"]["job_count"] == 2
 
         continue_jobs = SelectiveFailJobService(db, worker["id"], {"left"})
         continued = WorkflowRunner(db, continue_jobs, poll_interval_seconds=0).run_graph(
@@ -903,6 +959,7 @@ def check_recovery() -> None:
         )
         waiting = runner.run_workflow(gate_definition["id"])
         approval = reopened.list_approvals(state="pending", run_id=waiting["id"])[0]
+        assert_raises("cannot be paused from waiting_for_human", runner.pause_run, waiting["id"])
         runner.reconcile_runs()
         assert reopened.get_workflow_run(waiting["id"])["state"] == "waiting_for_human"
         runner.approve_approval(approval["id"])
@@ -965,6 +1022,582 @@ def check_recovery() -> None:
         assert "max_minutes exceeded" in (failed["error"] or ""), failed.get("error")
         assert jobs.prompts == [PO_PROMPT], jobs.prompts
 
+    for node_type, job_state in (
+        ("worker", "running"),
+        ("manager", "running"),
+        ("manager", "succeeded"),
+        ("worker", "callback_pending"),
+        ("worker", None),
+    ):
+        check_paused_attempt_recovery(node_type, job_state)
+    check_cancel_interrupted_callback()
+    check_clean_pause_recovery()
+
+
+def check_paused_attempt_recovery(node_type: str, job_state: str | None) -> None:
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "atlas.sqlite"
+        db = Database(path)
+        worker_id = db.upsert_worker({"name": "Fake", "base_url": "http://127.0.0.1:1"})["id"]
+        node = {"id": "work", "type": node_type, "worker_id": worker_id, "prompt": "recover"}
+        if node_type == "manager":
+            node["schema"] = "manager_decision_v1"
+        callback_pending = job_state == "callback_pending"
+        if callback_pending:
+            node["execution"] = "callback"
+        graph = {"start": "work", "nodes": [node], "edges": []}
+        run_id = db.create_workflow_run(
+            {
+                "state": "running", "graph_snapshot": graph, "current_nodes": ["work"], "started_at": now_iso(),
+                "counters": {"node_counts": {"work": 1}, "completed_nodes": []},
+            }
+        )["id"]
+        job_id = None
+        if job_state is not None:
+            job_id = db.create_job(
+                {
+                    "worker_id": worker_id, "prompt": "old",
+                    "state": "running",
+                    "execution": "callback" if callback_pending else "stream",
+                }
+            )["id"]
+            if callback_pending:
+                db.update_job(job_id, callback_deadline_at="2099-01-01T00:00:00Z")
+        attempt = db.create_workflow_node(
+            {"run_id": run_id, "node_key": "work", "state": "running", "attempt": 1, "job_id": job_id}
+        )
+        assert WorkflowRunner(db, FakeJobService(db, worker_id)).pause_run(run_id)["state"] == "paused"
+        if job_state == "succeeded":
+            # The job finishes after pause. Its workflow outcome and outgoing queue are still pending.
+            db.append_job_text(job_id, '{"stop":true,"reason":"done","next":[]}')
+            db.update_job(job_id, state="succeeded", finished_at=now_iso())
+        if node_type == "worker" and job_state == "running":
+            with db.connect() as conn:
+                conn.execute(
+                    """
+                    WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<10000)
+                    INSERT INTO workflow_runs(id, name, state, created_at, updated_at)
+                    SELECT 'history-' || n, 'History', 'succeeded', '2099-01-01', '2099-01-01' FROM history
+                    """
+                )
+            assert [row["id"] for row in db.list_workflow_runs_for_reconciliation()] == [run_id]
+
+        config = Config(
+            host="127.0.0.1", port=0, db_path=path, api_token=None,
+            request_timeout_seconds=2, enable_loopback_without_token=True,
+        )
+        with closing(AtlasRuntime(config)) as first:
+            recovered = first.db.get_workflow_run(run_id)
+            assert recovered["state"] == "recovery_required", recovered
+            record = recovered["counters"]["recovery"]
+            assert record["interrupted"] == [{
+                "workflow_node_id": attempt["id"], "node_key": "work", "job_id": job_id,
+                "attempt": 1, "callback_pending": callback_pending,
+            }]
+            assert first.db.get_workflow_node(attempt["id"])["state"] == "interrupted"
+            assert "duplicate external worker side effects" in record["warning"]
+            if callback_pending:
+                assert "callback" in record["warning"]
+
+        with closing(AtlasRuntime(config)) as second:
+            db = second.db
+            assert db.get_workflow_run(run_id)["counters"]["recovery"] == record
+            if callback_pending:
+                assert db.get_job(job_id)["state"] == "running"
+                second.jobs.apply_worker_callback(job_id, {"run_id": job_id, "status": "succeeded", "summary": "late result"})
+                assert db.get_job(job_id)["state"] == "succeeded"
+                assert db.get_workflow_run(run_id)["state"] == "recovery_required"
+            jobs = FakeJobService(db, worker_id, lambda _: '{"stop":true,"reason":"done","next":[]}')
+            second.workflows.job_service = jobs
+            old_job_count = len(db.list_jobs())
+            assert post_resume(second, run_id, {}) == (
+                400, {"error": "workflow run requires explicit retry_interrupted authorization"},
+            )
+            assert len(db.list_jobs()) == old_job_count and jobs.prompts == []
+            assert db.get_workflow_run(run_id)["state"] == "recovery_required"
+
+            status, response = post_resume(second, run_id, {"retry_interrupted": True})
+            assert status == 202 and set(response) == {"run"} and response["run"]["id"] == run_id, response
+            retried = wait_for_run(db, run_id, "succeeded")
+            wait_for_runner_stopped(second.workflows, run_id)
+            assert len(jobs.prompts) == 1 and "recover" in jobs.prompts[0]
+            assert len(db.list_jobs()) == old_job_count + 1
+            assert retried["counters"]["recovery"]["retry_authorized_at"]
+            assert retried["counters"]["completed_nodes"] == ["work"]
+            events = [
+                event for event in db.list_workflow_events(run_id) if event["event_type"].startswith("recovery_")
+            ]
+            assert [(event["event_type"], event["payload"]) for event in events] == [
+                ("recovery_required", record), ("recovery_retry_authorized", {"nodes": ["work"]}),
+            ]
+            audit = [
+                row for row in reversed(db.list_audit())
+                if row["resource_id"] == run_id and row["action"].startswith("workflow.recovery_")
+            ]
+            assert [(row["action"], row["actor"], row["details"]) for row in audit] == [
+                ("workflow.recovery_required", "local", record),
+                ("workflow.recovery_retry_authorized", "local", {"nodes": ["work"]}),
+            ]
+            assert db.verify_audit_chain()["ok"]
+
+
+def check_cancel_interrupted_callback() -> None:
+    for state in ("paused", "running"):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "atlas.sqlite"
+            db = Database(path)
+            worker_id = db.upsert_worker({"name": "Fake", "base_url": "http://127.0.0.1:1"})["id"]
+            graph = {
+                "start": "work", "edges": [],
+                "nodes": [{"id": "work", "type": "worker", "worker_id": worker_id, "prompt": "work", "execution": "callback"}],
+            }
+            run_id = db.create_workflow_run({
+                "state": state, "graph_snapshot": graph, "current_nodes": ["work"],
+            })["id"]
+            job_id = db.create_job({
+                "worker_id": worker_id, "prompt": "work", "state": "running", "execution": "callback",
+            })["id"]
+            db.update_job(job_id, callback_deadline_at="2099-01-01T00:00:00Z")
+            attempt = db.create_workflow_node({
+                "run_id": run_id, "node_key": "work", "state": "running", "attempt": 1, "job_id": job_id,
+            })
+            config = Config(
+                host="127.0.0.1", port=0, db_path=path, api_token=None,
+                request_timeout_seconds=2, enable_loopback_without_token=True,
+            )
+            with closing(AtlasRuntime(config)) as runtime:
+                assert db.get_workflow_run(run_id)["state"] == "recovery_required"
+                assert db.get_workflow_node(attempt["id"])["state"] == "interrupted"
+                assert db.get_job(job_id)["state"] == "running"
+                assert runtime.workflows.cancel_run(run_id)["state"] == "cancelled"
+                assert db.get_job(job_id)["state"] == "cancel_requested"
+                assert any(event["event_type"] == "cancel_requested" for event in db.get_job_events_after(job_id))
+                runtime.jobs.apply_worker_callback(job_id, {"run_id": job_id, "status": "succeeded"})
+                terminal = db.get_job(job_id)
+                assert terminal["state"] == "cancelled"
+                events = db.get_job_events_after(job_id)
+                assert runtime.jobs.cancel(job_id) == terminal
+                assert db.get_job_events_after(job_id) == events
+
+
+def post_resume(runtime: AtlasRuntime, run_id: str, body: dict) -> tuple[int, dict]:
+    # Exercise the actual handler, RBAC and response serialization without binding a socket.
+    request_body = json.dumps(body).encode("utf-8")
+    handler = AtlasHandler.__new__(AtlasHandler)
+    handler.server = SimpleNamespace(runtime=runtime)
+    handler.client_address = ("127.0.0.1", 0)
+    handler.rfile = BytesIO(
+        f"POST /api/workflow-runs/{run_id}/resume HTTP/1.0\r\nContent-Length: {len(request_body)}\r\n\r\n".encode()
+        + request_body
+    )
+    handler.wfile = BytesIO()
+    handler.handle_one_request()
+    headers, payload = handler.wfile.getvalue().split(b"\r\n\r\n", 1)
+    return int(headers.split(b" ", 2)[1]), json.loads(payload)
+
+
+def check_clean_pause_recovery() -> None:
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "atlas.sqlite"
+        db = Database(path)
+        worker_id = db.upsert_worker({"name": "Fake", "base_url": "http://127.0.0.1:1"})["id"]
+        graph = {
+            "start": "first",
+            "nodes": [
+                {"id": key, "type": "worker", "worker_id": worker_id, "prompt": key} for key in ("first", "second")
+            ],
+            "edges": [{"from": "first", "to": "second"}],
+        }
+        definition = db.create_workflow_definition({"status": "active", "name": "Clean pause", "graph": graph})
+        for restart in (False, True):
+            jobs = BlockingFakeJobService(db, worker_id)
+            runner = WorkflowRunner(db, jobs, poll_interval_seconds=0)
+            run_id = runner.start_workflow(definition["id"])["id"]
+            assert jobs.started.wait(timeout=2)
+            assert runner.pause_run(run_id)["state"] == "paused"
+            with runner._thread_lock:
+                thread = runner._threads[run_id]
+                assert thread.is_alive()
+            if restart:
+                jobs.release.set()
+                jobs.wait_stopped()
+                paused = wait_for_current_nodes(db, run_id, ["second"])
+                wait_for_runner_stopped(runner, run_id)
+                assert paused["state"] == "paused" and paused["counters"]["completed_nodes"] == ["first"]
+                attempts = db.list_workflow_nodes(run_id)
+                assert len(attempts) == 1 and attempts[0]["state"] == "succeeded" and attempts[0]["job_id"]
+                assert jobs.prompts == ["first"]
+                # Pre-B1 recovery could leave an older attempt marked running after replay succeeded.
+                legacy = db.create_workflow_node({"run_id": run_id, "node_key": "first", "state": "running"})
+                empty = db.create_workflow_run({
+                    "state": "paused", "graph_snapshot": graph, "current_nodes": [],
+                    "counters": {"completed_nodes": ["first", "second"]},
+                })
+                db.create_workflow_node({"run_id": empty["id"], "node_key": "first", "state": "running"})
+                db = Database(path)
+                jobs = FakeJobService(db, worker_id)
+                runner = WorkflowRunner(db, jobs, poll_interval_seconds=0)
+                runner.reconcile_runs()
+                assert db.get_workflow_run(run_id)["state"] == "paused"
+                assert db.get_workflow_node(legacy["id"])["state"] == "running"
+                assert db.get_workflow_run(empty["id"])["state"] == "paused"
+                runner.resume_run(empty["id"])
+                wait_for_run(db, empty["id"], "succeeded")
+                wait_for_runner_stopped(runner, empty["id"])
+                assert jobs.prompts == []
+                runner.resume_run(run_id)
+            else:
+                runner.reconcile_runs()
+                assert db.get_workflow_run(run_id)["state"] == "paused"
+                runner.resume_run(run_id)
+                with runner._thread_lock:
+                    assert runner._threads[run_id] is thread
+                jobs.release.set()
+                jobs.wait_stopped()
+            finished = wait_for_run(db, run_id, "succeeded")
+            wait_for_runner_stopped(runner, run_id)
+            assert jobs.prompts == (["second"] if restart else ["first", "second"])
+            assert "recovery" not in finished["counters"]
+
+        held = runner.start_workflow(definition["id"], hold=True)
+        control = db.create_workflow_run(
+            {
+                "state": "paused", "current_nodes": ["done"],
+                "graph_snapshot": {"start": "done", "nodes": [{"id": "done", "type": "join", "mode": "all"}], "edges": []},
+            }
+        )
+        db = Database(path)
+        jobs = FakeJobService(db, worker_id)
+        runner = WorkflowRunner(db, jobs, poll_interval_seconds=0)
+        runner.reconcile_runs()
+        assert jobs.prompts == [] and not db.list_workflow_nodes(held["id"])
+        for run in (held, control):
+            assert db.get_workflow_run(run["id"])["state"] == "paused"
+            runner.resume_run(run["id"])
+            finished = wait_for_run(db, run["id"], "succeeded")
+            wait_for_runner_stopped(runner, run["id"])
+            assert "recovery" not in finished["counters"]
+        assert jobs.prompts == ["first", "second"]
+
+
+def crash_during_terminal_checkpoint(
+    path: Path, run_id: str, worker_id: str, paused: bool, cut: str, outcome: str,
+) -> None:
+    db = Database(path)
+
+    class Jobs(SelectiveFailJobService):
+        def submit(self, payload: dict, *, on_created=None) -> dict:
+            if paused and not self.prompts:
+                runner.pause_run(run_id)
+            return super().submit(payload, on_created=on_created)
+
+    succeed = outcome == "succeeded"
+    runner = WorkflowRunner(db, Jobs(db, worker_id, set() if succeed else {"first"}), poll_interval_seconds=0)
+    connect = sqlite3.connect
+
+    class CrashConnection(sqlite3.Connection):
+        checkpoint_written = False
+
+        def execute(self, sql, parameters=()):
+            cursor = super().execute(sql, parameters)
+            if sql.startswith("UPDATE workflow_nodes SET state =") and parameters[0] == ("succeeded" if succeed else "failed"):
+                point = "attempt"
+            elif "INSERT INTO workflow_events(" in sql:
+                point = parameters[2]
+                if point == "run_finished" or (paused and outcome == "stop" and point == "node_failed"):
+                    self.checkpoint_written = True
+            elif "INSERT INTO workflow_edges(" in sql:
+                point = "edge_row"
+            elif sql.startswith("UPDATE workflow_runs SET current_nodes =") and json.loads(parameters[0]) == (
+                ["join"] if succeed else ["second"]
+            ):
+                self.checkpoint_written = True
+                point = "queue"
+            elif sql.startswith("UPDATE workflow_runs SET state =") and parameters[0] == "failed":
+                point = "failed_run"
+            else:
+                return cursor
+            if point == cut:
+                os._exit(73)
+            return cursor
+
+        def commit(self):
+            super().commit()
+            if self.checkpoint_written and cut == "committed":
+                os._exit(73)
+
+    run = db.get_workflow_run(run_id)
+    with patch("sqlite3.connect", side_effect=lambda *args, **kwargs: connect(*args, factory=CrashConnection, **kwargs)):
+        runner._execute_run(run_id, run["graph_snapshot"], {"stop_on_first_failure": outcome != "continue"}, {})
+
+
+def cut_terminal_checkpoint(path: Path, run_id: str, worker_id: str, paused: bool, cut: str, outcome: str) -> None:
+    child = multiprocessing.get_context("spawn").Process(
+        target=crash_during_terminal_checkpoint, args=(path, run_id, worker_id, paused, cut, outcome),
+    )
+    child.start()
+    child.join(timeout=10)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    assert child.exitcode == 73, (outcome, paused, cut, child.exitcode)
+    child.close()
+
+
+def check_terminal_checkpoint_recovery() -> None:
+    for paused in (True, False):
+        for cut in ("attempt", "node_succeeded", "edge_row", "edge_taken", "guard_tripped", "condition_skipped", "queue", "committed"):
+            with TemporaryDirectory() as tmp:
+                path = Path(tmp) / "atlas.sqlite"
+                db = Database(path)
+                worker_id = db.upsert_worker({"name": "Fake", "base_url": "http://127.0.0.1:1"})["id"]
+                graph = {
+                    "start": "first",
+                    "nodes": [
+                        {"id": key, "type": "worker", "worker_id": worker_id, "prompt": key}
+                        for key in ("first", "second", "skipped")
+                    ] + [{"id": "join", "type": "join", "mode": "all"}],
+                    "edges": [
+                        {"from": "first", "to": "join"},
+                        {"from": "first", "to": "skipped", "condition": {"type": "max_iterations_below", "node": "first", "max": 1}},
+                        {"from": "join", "to": "second"},
+                    ],
+                }
+                run_id = db.create_workflow_run({
+                    "state": "running", "graph_snapshot": graph, "current_nodes": ["first"], "started_at": now_iso(),
+                    "counters": {"completed_nodes": []},
+                })["id"]
+                cut_terminal_checkpoint(path, run_id, worker_id, paused, cut, "succeeded")
+
+                db = Database(path)
+                attempt, = db.list_workflow_nodes(run_id)
+                run = db.get_workflow_run(run_id)
+                events = db.list_workflow_events(run_id)
+                committed = cut == "committed"
+                assert attempt["state"] == ("succeeded" if committed else "running"), (paused, cut, attempt)
+                assert run["state"] == ("paused" if paused else "running"), (paused, cut, run)
+                assert run["current_nodes"] == (["join"] if committed else ["first"]), (paused, cut, run)
+                assert run["counters"]["completed_nodes"] == (["first"] if committed else []), (paused, cut, run)
+                assert run["counters"]["jobs_started"] == int(committed), (paused, cut, run)
+                assert len(db.list_workflow_edges(run_id)) == int(committed), (paused, cut)
+                outcome_types = {"node_succeeded", "edge_taken", "guard_tripped", "condition_skipped"}
+                assert [e["event_type"] for e in events if e["event_type"] in outcome_types] == (
+                    ["node_succeeded", "edge_taken", "guard_tripped", "condition_skipped"] if committed else []
+                ), (paused, cut, events)
+                assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
+                assert db.get_job(attempt["job_id"])["state"] == "succeeded"
+
+                config = Config(
+                    host="127.0.0.1", port=0, db_path=path, api_token=None,
+                    request_timeout_seconds=2, enable_loopback_without_token=True,
+                )
+                jobs = FakeJobService(db, worker_id)
+                with patch("atlas.app.JobManager.submit", side_effect=jobs.submit), closing(AtlasRuntime(config)) as runtime:
+                    if committed:
+                        if paused:
+                            assert post_resume(runtime, run_id, {})[0] == 202
+                        finished = wait_for_run(db, run_id, "succeeded")
+                        wait_for_runner_stopped(runtime.workflows, run_id)
+                        assert finished["counters"]["completed_nodes"] == ["first", "join", "second"]
+                        assert jobs.prompts == ["second"]
+                    else:
+                        assert post_resume(runtime, run_id, {}) == (
+                            400, {"error": "workflow run requires explicit retry_interrupted authorization"},
+                        )
+                        assert db.get_workflow_run(run_id)["state"] == "recovery_required"
+                        assert jobs.prompts == [] and len(db.list_jobs()) == 1
+                    assert sum(job["prompt"] == "first" for job in db.list_jobs()) == 1
+
+        for outcome in ("stop", "continue"):
+            cuts = ["attempt", "node_failed", "committed"]
+            if outcome == "continue":
+                cuts.extend(("failure_recorded", "queue"))
+            elif not paused:
+                cuts.extend(("failed_run", "run_finished"))
+            for cut in cuts:
+                check_failed_checkpoint_cut(paused, cut, outcome)
+
+
+def check_failed_checkpoint_cut(paused: bool, cut: str, outcome: str) -> None:
+    case = (paused, cut, outcome)
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / "atlas.sqlite"
+        db = Database(path)
+        worker_id = db.upsert_worker({"name": "Fake", "base_url": "http://127.0.0.1:1"})["id"]
+        graph = {
+            "start": "first",
+            "nodes": [
+                {"id": key, "type": "worker", "worker_id": worker_id, "prompt": key} for key in ("first", "second")
+            ],
+            "edges": [{"from": "first", "to": "second"}],
+        }
+        policy = {"stop_on_first_failure": outcome == "stop"}
+        run_id = db.create_workflow_run({
+            "state": "running", "graph_snapshot": graph, "policy_snapshot": policy,
+            "current_nodes": ["first", "second"], "counters": {"completed_nodes": []}, "started_at": now_iso(),
+        })["id"]
+        cut_terminal_checkpoint(path, run_id, worker_id, paused, cut, outcome)
+
+        db = Database(path)
+        attempt, = db.list_workflow_nodes(run_id)
+        run = db.get_workflow_run(run_id)
+        error = f"workflow node first job {attempt['job_id']} ended as failed"
+        committed = cut == "committed"
+        continued = committed and outcome == "continue"
+        stopped = committed and outcome == "stop" and not paused
+        buffered = ["first", "second"]
+        assert attempt["state"] == ("failed" if committed else "running"), (case, attempt)
+        assert attempt["error"] == (error if committed else None), (case, attempt)
+        assert run["state"] == ("failed" if stopped else "paused" if paused else "running"), (case, run)
+        assert bool(run["finished_at"]) == stopped and run["error"] == (error if stopped else None), (case, run)
+        assert run["current_nodes"] == ([] if stopped else ["second"] if continued else buffered), (case, run)
+        assert run["counters"]["jobs_started"] == int(stopped or continued), (case, run)
+        assert run["counters"]["completed_nodes"] == [], (case, run)
+        assert run["counters"].get("failure_summary") == ({"count": 1, "nodes": ["first"]} if continued else None), (case, run)
+        assert not db.list_workflow_edges(run_id), case
+        events = db.list_workflow_events(run_id)
+        expected = [("node_failed", {"error": error})] if committed else []
+        if continued:
+            expected.append(("failure_recorded", {"node": "first", "error": error}))
+        if stopped:
+            expected.append(("run_finished", {"state": "failed", "error": error}))
+        assert [
+            (e["event_type"], e["payload"]) for e in events
+            if e["event_type"] in {"node_failed", "failure_recorded", "run_finished"}
+        ] == expected, (case, events)
+        assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
+
+        jobs = FakeJobService(db, worker_id)
+        runner = WorkflowRunner(db, jobs, poll_interval_seconds=0)
+        runner.reconcile_runs()
+        if not committed or (continued and not paused):
+            # Startup treats queued worker work conservatively in a running run.
+            assert db.get_workflow_run(run_id)["state"] == "recovery_required", case
+            assert_raises("explicit retry_interrupted authorization", runner.resume_run, run_id)
+        elif paused:
+            runner.resume_run(run_id)
+            wait_for_run(db, run_id, "failed" if continued else "succeeded")
+            wait_for_runner_stopped(runner, run_id)
+            assert jobs.prompts == (["second"] if continued else ["first", "second"]), case
+        else:
+            assert db.get_workflow_run(run_id) == run, case
+        assert sum(job["prompt"] == "first" for job in db.list_jobs()) == (2 if committed and paused and not continued else 1), case
+
+
+def check_terminal_checkpoint_write_error() -> None:
+    for paused in (False, True):
+        with TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "atlas.sqlite")
+            worker_id = db.upsert_worker({"name": "Fake", "base_url": "http://127.0.0.1:1"})["id"]
+            graph = {
+                "start": "first",
+                "nodes": [
+                    {"id": key, "type": "worker", "worker_id": worker_id, "prompt": key} for key in ("first", "second")
+                ],
+                "edges": [{"from": "first", "to": "second"}],
+            }
+            update = db._update_workflow_run
+            error = "injected checkpoint write failure"
+
+            def fail_checkpoint_queue(conn, run_id, fields):
+                if fields.get("current_nodes") == ["second"]:
+                    if paused:
+                        assert db.get_workflow_run(run_id)["state"] == "paused"
+                    raise sqlite3.OperationalError(error)
+                return update(conn, run_id, fields)
+
+            class Jobs(FakeJobService):
+                def submit(self, payload: dict, *, on_created=None) -> dict:
+                    if paused:
+                        runner.pause_run(db.list_workflow_runs()[0]["id"])
+                    job = super().submit(payload)
+                    on_created(job)
+                    return job
+
+            jobs = Jobs(db, worker_id)
+            runner = WorkflowRunner(db, jobs, poll_interval_seconds=0)
+            with patch.object(db, "_update_workflow_run", side_effect=fail_checkpoint_queue):
+                result = runner.run_graph(graph)
+            run_id = result["id"]
+            attempt, = db.list_workflow_nodes(run_id)
+            assert attempt["state"] == "failed" and attempt["error"] == error and attempt["finished_at"], (paused, attempt)
+            assert db.get_job(attempt["job_id"])["state"] == "succeeded"
+            assert result["state"] == "failed" and result["error"] == error and result["finished_at"], (paused, result)
+            assert result["current_nodes"] == []
+            assert result["counters"]["completed_nodes"] == [] and result["counters"]["jobs_started"] == 1
+            assert not db.list_workflow_edges(run_id)
+            outcomes = [
+                e for e in db.list_workflow_events(run_id)
+                if e["event_type"] in {"node_succeeded", "node_failed", "edge_taken", "run_finished"}
+            ]
+            assert [(e["event_type"], e["node_key"], e["payload"]) for e in outcomes] == [
+                ("node_failed", "first", {"error": error}),
+                ("run_finished", None, {"state": "failed", "error": error}),
+            ]
+            assert_raises("cannot be resumed from failed", runner.resume_run, run_id)
+            assert jobs.prompts == ["first"]
+
+
+def check_paused_failed_job_retry() -> None:
+    with TemporaryDirectory() as tmp:
+        db = Database(Path(tmp) / "atlas.sqlite")
+        worker_id = db.upsert_worker({"name": "Fake", "base_url": "http://127.0.0.1:1"})["id"]
+        definition = db.create_workflow_definition({
+            "status": "active", "name": "Retry failed paused visit",
+            "graph": {"start": "work", "nodes": [{"id": "work", "type": "worker", "worker_id": worker_id, "prompt": "work"}]},
+        })
+
+        class Jobs(SelectiveFailJobService):
+            def submit(self, payload: dict, *, on_created=None) -> dict:
+                if not self.prompts:
+                    run_id = db.list_workflow_runs()[0]["id"]
+                    runner.pause_run(run_id)
+                return super().submit(payload, on_created=on_created)
+
+        jobs = Jobs(db, worker_id, {"work"})
+        runner = WorkflowRunner(db, jobs, poll_interval_seconds=0)
+        run_id = runner.start_workflow(definition["id"])["id"]
+        wait_for_runner_stopped(runner, run_id)
+        assert db.get_workflow_run(run_id)["state"] == "paused"
+        assert db.get_workflow_run(run_id)["current_nodes"] == ["work"]
+        assert [node["state"] for node in db.list_workflow_nodes(run_id)] == ["failed"]
+
+        db = Database(db.path)
+        retry_jobs = FakeJobService(db, worker_id)
+        runner = WorkflowRunner(db, retry_jobs, poll_interval_seconds=0)
+        runner.reconcile_runs()
+        runner.resume_run(run_id)
+        wait_for_run(db, run_id, "succeeded")
+        wait_for_runner_stopped(runner, run_id)
+        assert retry_jobs.prompts == ["work"]
+
+
+def check_cancel_racing_terminal_checkpoint() -> None:
+    with TemporaryDirectory() as tmp:
+        db = Database(Path(tmp) / "atlas.sqlite")
+        worker_id = db.upsert_worker({"name": "Fake", "base_url": "http://127.0.0.1:1"})["id"]
+        graph = {
+            "start": "first",
+            "nodes": [
+                {"id": key, "type": "worker", "worker_id": worker_id, "prompt": key} for key in ("first", "next")
+            ],
+            "edges": [{"from": "first", "to": "next"}],
+        }
+        jobs = FakeJobService(db, worker_id)
+        runner = WorkflowRunner(db, jobs, poll_interval_seconds=0)
+        checkpoint = db.checkpoint_workflow_node
+
+        def cancel_before_checkpoint(run_id, *args, **kwargs):
+            assert runner.cancel_run(run_id)["state"] == "cancelled"
+            return checkpoint(run_id, *args, **kwargs)
+
+        with patch.object(db, "checkpoint_workflow_node", side_effect=cancel_before_checkpoint):
+            run = runner.run_graph(graph)
+        assert run["state"] == "cancelled" and run["current_nodes"] == []
+        assert jobs.prompts == ["first"]
+        assert [node["state"] for node in db.list_workflow_nodes(run["id"])] == ["succeeded"]
+        assert sum(e["event_type"] == "run_finished" for e in db.list_workflow_events(run["id"])) == 1
+
 
 class FakeJobService:
     def __init__(self, db: Database, worker_id: str, responder=None):
@@ -995,6 +1628,8 @@ class SelectiveFailJobService(FakeJobService):
         self.prompts.append(prompt)
         state = "failed" if prompt in self.failing_prompts else "succeeded"
         job = self.db.create_job({"worker_id": self.worker_id, "prompt": prompt, "state": state})
+        if on_created is not None:
+            on_created(job)
         if state == "succeeded":
             self.db.append_job_text(job["id"], f"result: {prompt}")
         else:
@@ -1015,6 +1650,8 @@ class BlockingFakeJobService(FakeJobService):
         self.payloads.append(dict(payload))
         self.prompts.append(prompt)
         job = self.db.create_job({"worker_id": self.worker_id, "prompt": prompt, "state": "running"})
+        if on_created is not None:
+            on_created(job)
         if len(self.prompts) == 1:
             self.started.set()
             thread = threading.Thread(target=self._finish_after_release, args=(job["id"], prompt), daemon=True)

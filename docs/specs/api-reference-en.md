@@ -873,8 +873,11 @@ curl -sS -X POST "$BASE_URL/api/workflow-runs/wfr_xxx/resume" \
 curl -sS -X POST "$BASE_URL/api/workflow-runs/wfr_xxx/cancel"
 ```
 
-Ordinary Resume works only from `paused`. A `recovery_required` run requires
-explicit acceptance of duplicate-side-effect risk:
+Atlas saves successful node outcomes and their queue advances together.
+Ordinary Resume works from `paused`. If a worker or manager node was still in flight
+when Atlas restarted, the paused run moves to `recovery_required`. A plain resume
+then returns 400 with `{"error":"workflow run requires explicit retry_interrupted authorization"}`.
+Set the following flag to accept the risk of duplicate side effects.
 
 ```json
 {"retry_interrupted":true}
@@ -883,6 +886,7 @@ explicit acceptance of duplicate-side-effect risk:
 A state-changing pause, ordinary resume, or cancel writes one audit row with the caller as
 `workflow_run.paused`, `workflow_run.resumed`, or `workflow_run.cancelled`. The cancel row lists
 the pending approvals cancelled by that request in `details.cancelled_approval_ids`.
+Cancelling a run also requests cancellation of active jobs linked to interrupted attempts.
 Recovery retry authorization continues to use `workflow.recovery_retry_authorized`.
 
 ## 9. Artifacts and Files

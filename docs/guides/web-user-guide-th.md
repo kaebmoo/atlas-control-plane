@@ -213,6 +213,7 @@ stateDiagram-v2
   running --> failed: โหนดล้มเหลวหรือชน guard
   running --> cancelled: ยกเลิก
   running --> recovery_required: Atlas restart กลาง run
+  paused --> recovery_required: Atlas restart ขณะที่โหนดยังทำงานค้าง
   recovery_required --> running: กู้คืนงานที่ค้าง
   succeeded --> [*]
   failed --> [*]

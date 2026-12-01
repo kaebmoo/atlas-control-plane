@@ -92,9 +92,9 @@ terminal กลับมาที่ callback endpoint ที่มี signed to
 ไม่กลับมา reaper จะตัด job เป็น failed หลัง `ATLAS_CALLBACK_TIMEOUT_SECONDS`
 การ restart Atlas จะ**ไม่**ล้ม job ที่รอ callback — งานยังรันอยู่บน worker จริง
 และปิดได้ด้วย callback ที่มาช้า (หรือ reaper) — ต่างจาก job แบบ stream ที่
-connection ขาดไปพร้อม restart ส่วน workflow run พฤติกรรมเดิมไม่เปลี่ยน: run
-ที่โดน restart กลาง node ยังพักที่ `recovery_required` (recovery entry จะติดธง
-`callback_pending` ให้ และผลของ job ยังมาลงที่ job row ตามปกติ)
+connection ขาดไปพร้อม restart ส่วน workflow run ที่ถูกขัดจังหวะระหว่างรัน node
+จะเปลี่ยนเป็น `recovery_required` รวมถึง run ที่ pause ไว้ รายการ recovery จะติดธง
+`callback_pending` ให้ job ของ node และผลของ job ยังมาลงที่ job row ตามปกติ
 รายละเอียด: [API reference §6](specs/api-reference-th.md)
 
 ---
@@ -104,15 +104,20 @@ connection ขาดไปพร้อม restart ส่วน workflow run พ�
 | สถานะ | ความหมาย |
 | --- | --- |
 | `running` | กำลังรัน node |
-| `paused` | ผู้ใช้สั่งหยุด; resume ทำต่อโดยไม่ทำ node ที่เสร็จแล้วซ้ำ |
+| `paused` | ผู้ใช้สั่ง pause หรือสร้าง run แบบ hold หลังเริ่มระบบใหม่ run จะยังอยู่ในสถานะนี้หากไม่มีการรัน worker หรือ manager node ที่ถูกขัดจังหวะ |
 | `waiting_for_human` | หยุดรอการตัดสินใจจากผู้ใช้ที่ `human_gate` |
-| `recovery_required` | Atlas restart กลางคัน; node ที่ค้างต้อง retry เอง |
+| `recovery_required` | ต้องอนุญาตให้ retry อย่างชัดเจนหลังเริ่มระบบใหม่ รวมถึงกรณี run ที่ pause ไว้ขณะ worker หรือ manager node ยังทำงานค้าง |
 | `succeeded` | node ที่ไปถึงได้เสร็จทั้งหมด |
 | `failed` | node ล้มเหลวหรือ guard ทำงาน |
 | `cancelled` | ผู้ใช้ยกเลิก |
 
-หลัง restart, node ที่ค้างจะ **ไม่** ถูก retry อัตโนมัติ — ใช้ **Retry interrupted**
-หลังตรวจความเสี่ยง side effect ซ้ำเท่านั้น ดู diagram lifecycle ได้ใน
+หลังเริ่มระบบใหม่ ใช้ **Retry interrupted** เพื่ออนุญาตให้สร้าง job ใหม่สำหรับ worker
+หรือ manager node ที่ถูกขัดจังหวะหลังตรวจความเสี่ยงที่ side effect จะเกิดซ้ำแล้ว
+แม้ job จบแล้ว หาก node ยังไม่เสร็จใน workflow และ attempt ยังอยู่ในสถานะ `running`
+ก็ถือว่าถูกขัดจังหวะ Atlas บันทึก attempt ที่สำเร็จ เส้นทางขาออก event และคิวที่อัปเดต
+ในธุรกรรมเดียวกัน run ที่ pause ไว้และไม่มี attempt ที่ถูกขัดจังหวะจะยังคงอยู่ในสถานะเดิม
+และเมื่อ resume จะทำงานต่อจากคิวที่บันทึกไว้
+ดู diagram lifecycle ได้ใน
 [คู่มือเว็บ §7](guides/web-user-guide-th.md#7-monitor-ติดตาม-workflow)
 
 ---

@@ -823,8 +823,11 @@ curl -sS -X POST "$BASE_URL/api/workflow-runs/wfr_xxx/resume" \
 curl -sS -X POST "$BASE_URL/api/workflow-runs/wfr_xxx/cancel"
 ```
 
-Resume ปกติใช้ได้จาก `paused` เท่านั้น ถ้าเป็น `recovery_required` ต้องยอมรับความเสี่ยง
-side effect ซ้ำอย่างชัดเจน:
+Atlas บันทึกผลสำเร็จของ node และคิวที่อัปเดตในธุรกรรมเดียวกัน
+Resume ปกติใช้ได้จาก `paused` หาก worker หรือ manager node ยังทำงานค้างอยู่ขณะ
+Atlas เริ่มใหม่ run ที่ pause ไว้จะเปลี่ยนเป็น `recovery_required` การ resume แบบปกติ
+ในสถานะนี้จะได้ 400 พร้อม `{"error":"workflow run requires explicit retry_interrupted authorization"}`
+ให้ตั้ง flag ต่อไปนี้เพื่อยอมรับความเสี่ยงที่ side effect จะเกิดซ้ำ
 
 ```json
 {"retry_interrupted":true}
@@ -833,6 +836,7 @@ side effect ซ้ำอย่างชัดเจน:
 เมื่อ pause, resume ตามปกติ หรือ cancel เปลี่ยนสถานะ ระบบเขียน audit row หนึ่งแถวโดยระบุผู้เรียก
 และใช้ action `workflow_run.paused`, `workflow_run.resumed` หรือ `workflow_run.cancelled` ตามลำดับ
 แถวของ cancel ระบุ ID ของ approval ที่ค้างและถูกยกเลิกโดยคำขอนั้นใน `details.cancelled_approval_ids`
+เมื่อ cancel run ระบบจะขอยกเลิก job ที่ยังทำงานอยู่และเชื่อมกับ attempt ที่ถูกขัดจังหวะด้วย
 การอนุญาตให้ retry ระหว่าง recovery ยังคงใช้ `workflow.recovery_retry_authorized`
 
 ## 9. Artifacts และ Files

@@ -60,9 +60,15 @@ systemctl enable --now atlas
 ```
 
 `systemctl stop` sends SIGTERM, which Atlas handles the same way as Ctrl+C: the trigger
-scheduler is stopped, the callback reaper is stopped, the listening socket is closed, and
-the process exits 0 after printing `Atlas stopped.`. A run interrupted mid-flight is
-recovered by the reconcile pass on the next start, so a stop is safe at any moment.
+scheduler is stopped, startup outbound reconciliation and the callback reaper are stopped,
+the listening socket is closed, and the process exits 0 after printing `Atlas stopped.`.
+Shutdown waits for those two background threads, up to about 10 seconds each (normally
+none — reconciliation finishes soon after start). A run interrupted mid-flight is recovered
+by the reconcile pass on the next start, so a stop is safe at any moment. A webhook whose
+send completes while Atlas is stopping stays `pending` without counting the attempt and is
+sent again with the same `delivery_id` on the next start, so the number of sends can
+exceed `ATLAS_OUTBOUND_MAX_ATTEMPTS` across restarts; receivers deduplicate by delivery
+id.
 
 ### Atlas Notify sidecar (approval reminders → email/Telegram)
 

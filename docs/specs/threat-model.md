@@ -41,6 +41,33 @@ with a trusted head recorded earlier outside the database. A missing row at that
 also indicates a mismatch. Truncation or consistent rewriting of a tail that no
 recorded head covers is undetectable. [Audit chain](../concepts-en.md#16-audit-chain)
 
+## Restart recovery
+
+Startup parks runs with interrupted worker or manager attempts in `recovery_required`,
+including paused runs. Atlas commits the node outcome, its events and outgoing
+edges, and any updates to the queue and counters together. A paused run with only
+queued work stays paused. Recovery commits the interrupted attempt markers,
+recovery record, workflow event, and audit row together. An explicit
+`retry_interrupted` resume creates a new job and can repeat remote side effects.
+A pending callback can still report the original job's outcome. Cancelling the
+run requests cancellation of any still-active job linked to an interrupted attempt.
+The gate exercises both sides of the checkpoint in
+`scripts/check_workflows.py::check_terminal_checkpoint_recovery` and cancellation
+in `scripts/check_workflows.py::check_cancel_interrupted_callback`.
+
+With stop-on-first-failure, plain resume retries any visit recorded as failed while
+the run was paused. That includes a failed job, rejected output or manager decision
+from a successful job, and a job wait timeout where Atlas only attempts to cancel
+the old job, which may still be running. Continue-on-failure records the failure and
+advances the queue. If the checkpoint write rolls back, Atlas tries to mark the
+attempt failed separately and fails the run from running or paused.
+
+Startup also recovers missing completion deliveries for completed webhook runs.
+The scan recognizes completion rows, including manual deliveries, by their SQL
+NULL payload. An event delivery leaves completion eligible for reconciliation.
+Normal signing and destination checks apply to the recovered delivery, and
+recipients can deduplicate retries by delivery ID.
+
 ## Trust boundaries
 
 | Actor | Trust | Enforcement |

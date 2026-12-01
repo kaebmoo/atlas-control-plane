@@ -289,19 +289,23 @@ class OutboundService:
             with self._inflight_lock:
                 self._inflight.discard(delivery_id)
 
-    def _drive_owned(self, delivery: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
+    def _drive_owned(
+        self, delivery: dict[str, Any], run: dict[str, Any], stop: threading.Event | None = None,
+    ) -> dict[str, Any]:
         """Claim ownership, RE-READ the row, and only drive it if it is still pending — by the
         time we win the claim the previous owner may already have finished it, and re-sending a
         terminal row is exactly the delivered->failed regression this guard exists to prevent."""
         with self._claimed(delivery["id"]) as owned:
-            if not owned:
-                return delivery  # someone else is mid-attempt; they will finish it
+            if not owned or (stop is not None and stop.is_set()):
+                return delivery
             current = self.db.get_delivery(delivery["id"]) or delivery
             if current["status"] != "pending":
                 return current
-            return self._run_to_completion(current, run)
+            return self._run_to_completion(current, run, stop)
 
-    def deliver_run_completion(self, run: dict[str, Any]) -> dict[str, Any] | None:
+    def deliver_run_completion(
+        self, run: dict[str, Any], *, stop: threading.Event | None = None,
+    ) -> dict[str, Any] | None:
         """Call once, right after a run reaches succeeded/failed (from the run's own background
         completion thread) AND from restart reconcile. Both target a deterministic delivery id
         for the run, claimed atomically: whoever wins the insert drives the full bounded-retry
@@ -327,7 +331,7 @@ class OutboundService:
         )
         if not created:
             return delivery  # another path already owns this run's completion delivery
-        return self._drive_owned(delivery, run)
+        return self._drive_owned(delivery, run, stop)
 
     def deliver_approval_overdue(
         self,
@@ -484,38 +488,57 @@ class OutboundService:
             }
         )
 
-    def reconcile(self) -> None:
+    def reconcile(self, stop: threading.Event | None = None) -> None:
         """Crash/restart recovery — no delivery-attempt thread survives a restart. Complete on
         both axes, keyed off the deliveries/runs tables directly (NOT a capped run scan, so an
         interrupted delivery is recovered no matter how old its run is): (1) every delivery left
         `pending` is re-driven to a terminal state, and (2) every terminal run whose _meta.reply
-        asked for webhook delivery but that has NO delivery row (a crash between finalizing the
-        run and creating the row) gets one created and driven. Mirrors WorkflowRunner.reconcile_runs
+        asked for webhook delivery but lacks a completion delivery row (a crash between finalizing
+        the run and creating the row) gets one created and driven. Mirrors WorkflowRunner.reconcile_runs
         / JobManager.reconcile_jobs — same "no thread survives, resume from the DB" discipline."""
+        if stop is not None and stop.is_set():
+            return
         for delivery_id in self.db.iter_pending_delivery_ids():
+            if stop is not None and stop.is_set():
+                return
             delivery = self.db.get_delivery(delivery_id)
             if not delivery or delivery["status"] != "pending":
                 continue  # a concurrent live attempt may have already moved it
             run = self.db.get_workflow_run(delivery["run_id"])
             if run:
-                self._drive_owned(delivery, run)
+                self._drive_owned(delivery, run, stop)
+        if stop is not None and stop.is_set():
+            return
         for run_id in self.db.runs_missing_webhook_delivery():
+            if stop is not None and stop.is_set():
+                return
             run = self.db.get_workflow_run(run_id)
             if run:
-                self.deliver_run_completion(run)
+                self.deliver_run_completion(run, stop=stop)
 
-    def _run_to_completion(self, delivery: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
-        while True:
-            delivery = self._attempt(delivery, run)
+    def _run_to_completion(
+        self, delivery: dict[str, Any], run: dict[str, Any], stop: threading.Event | None,
+    ) -> dict[str, Any]:
+        while stop is None or not stop.is_set():
+            delivery = self._attempt(delivery, run, stop)
             if delivery["status"] != "pending":
                 return delivery
-            time.sleep(min(_BACKOFF_BASE_SECONDS * (2 ** (delivery["attempts"] - 1)), _BACKOFF_CAP_SECONDS))
+            delay = min(_BACKOFF_BASE_SECONDS * (2 ** (delivery["attempts"] - 1)), _BACKOFF_CAP_SECONDS)
+            if stop is None:
+                time.sleep(delay)
+            else:
+                stop.wait(delay)
+        return delivery
 
-    def _attempt(self, delivery: dict[str, Any], run: dict[str, Any]) -> dict[str, Any]:
+    def _attempt(
+        self, delivery: dict[str, Any], run: dict[str, Any], stop: threading.Event | None = None,
+    ) -> dict[str, Any]:
         if not self.settings.secret_key:
             reason = "ATLAS_SECRET_KEY is not configured; refusing to send an unsigned delivery"
             return self._block(delivery, reason)
         target = resolve_outbound_target(delivery["url"], self.settings.allowlist)
+        if stop is not None and stop.is_set():
+            return delivery
         if not target.allowed:
             return self._block(delivery, target.reason)
         # A stored payload means this is an EVENT delivery (D2c-2). Its body describes a moment in
@@ -541,9 +564,15 @@ class OutboundService:
         body = json.dumps(body_dict, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
         headers = {"Content-Type": "application/json", "X-Atlas-Signature": sign_delivery_body(self.settings.secret_key, body)}
         attempts = delivery["attempts"] + 1
+        if stop is not None and stop.is_set():
+            return delivery
         try:
             status = _send(target, body, headers, self.settings.timeout_seconds)
             if 200 <= status < 300:
+                # DNS and HTTP may outlast the bounded shutdown join. Leave the
+                # delivery pending for the next startup instead of reopening SQLite.
+                if stop is not None and stop.is_set():
+                    return delivery
                 updated = self.db.update_delivery(
                     delivery["id"], status="delivered", attempts=attempts, last_error=None, delivered_at=now_iso()
                 ) or delivery
@@ -552,6 +581,8 @@ class OutboundService:
             error = f"receiver returned HTTP {status}"
         except (OSError, http.client.HTTPException) as exc:
             error = f"{type(exc).__name__}: {exc}"
+        if stop is not None and stop.is_set():
+            return delivery
         next_status = "pending" if attempts < delivery["max_attempts"] else "failed"
         updated = self.db.update_delivery(delivery["id"], status=next_status, attempts=attempts, last_error=error) or delivery
         if next_status == "failed":

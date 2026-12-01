@@ -71,12 +71,15 @@ explicitly names the worker as the enforcer.
 - **Overdue-approval reminders (GM-27).** With the scheduler, thresholds, destination, signing key, and
   allowlist configured, Atlas schedules one signed reminder per threshold. Retries can repeat requests.
   Human receipt and recipient selection are outside the guarantee.
-- **Restart recovery (GM-28).** A workflow worker node interrupted while its run was `running`
-  requires explicit authorization before retry after an Atlas restart. A retry creates a new job,
-  and the original job may already have caused remote side effects. The evidence covers worker nodes.
-  Startup currently skips runs paused with an in-flight worker or manager node. Plain resume
-  after restart can re-dispatch the node without authorization or a recovery event. Stage B1 is
-  scheduled to fix this gap.
+- **Restart recovery (GM-28).** Worker and manager nodes interrupted during an Atlas restart
+  require explicit authorization before retry, including when the run was paused. Atlas commits
+  node outcomes, events, edges, and resulting queue and counter updates together. Plain resume continues from
+  the saved queue. An authorized retry creates a new job, and the original job may already
+  have caused remote side effects.
+  With stop-on-first-failure, plain resume retries any visit that was recorded as failed while paused.
+  This includes a failed job, rejected output or manager decision from a successful job, and a job
+  wait timeout where Atlas only requested best-effort cancellation. Continue-on-failure records
+  the failure and advances the queue. If a checkpoint write fails, Atlas tries to fail the run even if it was paused.
 
 ## 3. What is not guaranteed
 
@@ -189,7 +192,7 @@ the robot's brain. [OpenBot robotics project](https://www.openbot.org), accessed
   declared conditions, fixed fan-out, and `all`, `any`, or `quorum` joins. Determinism describes the
   control-plane rules, with worker outputs supplied as inputs to those rules. Evidence covers human
   gates, configured caps, definition status, and explicit authorization to retry interrupted worker
-  nodes from runs that were `running` at restart (GM-01, GM-02, GM-03, GM-05, GM-28). Audit
+  and manager nodes in running or paused runs after restart (GM-01, GM-02, GM-03, GM-05, GM-28). Audit
   attribution is scoped (GM-07). Atlas checks chain consistency, and operators can compare against
   an externally recorded head to detect consistent rewrites of covered rows (GM-08).
   [Workflow concepts](concepts-en.md) · [Versioning and run

@@ -12,7 +12,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from .db import Database, WorkflowVersionConflict, now_iso, resolve_in_store
+from .db import Database, WorkflowCheckpointEvent, WorkflowVersionConflict, now_iso, resolve_in_store
 from .jobs import (
     CALLBACK_RETRY_ENVELOPE_SECONDS,
     JOB_EXECUTION_MODES,
@@ -599,8 +599,8 @@ class WorkflowRunner:
             # A held run is born paused and NEVER executes until an explicit resume — the
             # window exists so callers can attach input files (POST /api/workflow-runs/{id}/files)
             # race-free before the first node dispatches. Born-paused (not running-then-paused)
-            # so no runner thread can win a race with the state flip, and reconcile_runs
-            # (which skips paused) never adopts it after a restart.
+            # so no runner thread can win a race with the state flip. With no started
+            # attempt, restart reconciliation leaves it paused.
             state="paused" if hold else "running",
         )
         _audit_input_provenance(self.db, run["id"], input)
@@ -723,24 +723,30 @@ class WorkflowRunner:
 
     def reconcile_runs(self) -> None:
         with self._thread_lock:
-            for run in self.db.list_workflow_runs(limit=10000):
-                if run["state"] in {"succeeded", "failed", "cancelled", "paused", "waiting_for_human", "recovery_required"}:
-                    continue
+            for run in self.db.list_workflow_runs_for_reconciliation():
+                paused = run["state"] == "paused"
                 active = self._threads.get(run["id"])
                 if active and active.is_alive():
                     continue
                 try:
                     graph, policy = self._run_graph_policy(run)
                 except ValueError:
-                    self._mark_recovery_required(run, [], "workflow definition is unavailable")
+                    if not paused:
+                        self._mark_recovery_required(run, [], {}, "workflow definition is unavailable")
                     continue
                 node_map = {node["id"]: node for node in graph["nodes"]}
                 completed = set((run.get("counters") or {}).get("completed_nodes") or [])
                 runtime_nodes = self.db.list_workflow_nodes(run["id"])
                 interrupted = []
+                node_errors = {}
                 for runtime_node in runtime_nodes:
                     node = node_map.get(runtime_node["node_key"], {})
-                    if runtime_node["state"] == "running" and node.get("type") in {"worker", "manager"}:
+                    # Older replays could leave a running attempt behind for a completed node.
+                    if (
+                        runtime_node["state"] == "running"
+                        and runtime_node["node_key"] not in completed
+                        and node.get("type") in {"worker", "manager"}
+                    ):
                         # T3: a node whose job is callback-pending is NOT lost work — the job
                         # keeps running on the remote worker and its terminal state lands on
                         # the job row (reconcile_jobs exempts it; the reaper bounds it). The
@@ -764,12 +770,17 @@ class WorkflowRunner:
                                 "callback_pending": callback_pending,
                             }
                         )
-                        node_error = (
+                        node_errors[runtime_node["id"]] = (
                             "Atlas restarted; the node's callback job is still running on the remote worker"
                             if callback_pending
                             else "Atlas restarted during worker execution"
                         )
-                        self.db.update_workflow_node(runtime_node["id"], state="interrupted", error=node_error)
+                if paused:
+                    # A paused queue can contain work that has never started. Only a
+                    # persisted attempt can turn a pause into interrupted work.
+                    if interrupted:
+                        self._mark_recovery_required(run, interrupted, node_errors)
+                    continue
                 for node_key in run.get("current_nodes") or []:
                     node = node_map.get(node_key, {})
                     if node_key in completed or node.get("type") not in {"worker", "manager"}:
@@ -777,7 +788,7 @@ class WorkflowRunner:
                     if not any(item["node_key"] == node_key for item in interrupted):
                         interrupted.append({"workflow_node_id": None, "node_key": node_key, "job_id": None, "attempt": None})
                 if interrupted:
-                    self._mark_recovery_required(run, interrupted)
+                    self._mark_recovery_required(run, interrupted, node_errors)
                     continue
                 ready = [node for node in run.get("current_nodes") or [] if node not in completed]
                 if ready:
@@ -798,6 +809,7 @@ class WorkflowRunner:
         self,
         run: dict[str, Any],
         interrupted: list[dict[str, Any]],
+        node_errors: dict[str, str],
         reason: str = "Atlas restarted while worker work may have been in progress",
     ) -> None:
         warning = "Retry may duplicate external worker side effects; verify the interrupted job before authorizing."
@@ -808,11 +820,9 @@ class WorkflowRunner:
                 " outcome first — authorizing retry always submits a NEW job and duplicates that work."
             )
         counters = run.get("counters") or {}
-        counters["recovery"] = {"interrupted": interrupted, "reason": reason, "warning": warning}
-        self.db.update_workflow_run(run["id"], state="recovery_required", counters=counters, error=reason)
-        payload = {"interrupted": interrupted, "reason": reason, "warning": warning}
-        self.db.append_workflow_event(run["id"], "recovery_required", payload)
-        self.db.audit("workflow.recovery_required", "workflow_run", run["id"], payload)
+        recovery = {"interrupted": interrupted, "reason": reason, "warning": warning}
+        counters["recovery"] = recovery
+        self.db.mark_workflow_recovery_required(run["id"], counters, recovery, node_errors)
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:
         with self._thread_lock:
@@ -830,7 +840,7 @@ class WorkflowRunner:
             self.db.append_workflow_event(run_id, "run_cancelled")
             self.db.append_workflow_event(run_id, "run_finished", {"state": "cancelled"})
         for node in self.db.list_workflow_nodes(run_id):
-            if node["state"] == "running" and node.get("job_id"):
+            if node["state"] in {"running", "interrupted"} and node.get("job_id"):
                 self._cancel_job(node["job_id"])
         self._record_workflow_usage(run_id)
         self._notify_run_completed(run_id)
@@ -1111,19 +1121,21 @@ class WorkflowRunner:
             join_states.setdefault(node_key, state)
         deadline = _workflow_deadline(run, policy)
 
-        def schedule_outgoing(node_key: str, node: dict[str, Any], manager_decision: dict[str, Any] | None = None) -> None:
+        def schedule_outgoing(
+            node_key: str, node: dict[str, Any], manager_decision: dict[str, Any] | None,
+            events: list[WorkflowCheckpointEvent],
+        ) -> None:
             manager_selected = set((manager_decision or {}).get("selected_nodes") or [])
             for edge in outgoing.get(node_key, []):
                 condition = edge.get("condition", {"type": "always"})
                 condition_result = _evaluate_condition(condition, artifacts, counters, manager_selected)
                 if condition_result["matched"]:
-                    self.db.append_workflow_edge(run_id, edge["from"], edge["to"], condition_result)
-                    self.db.append_workflow_event(
-                        run_id,
+                    events.append(WorkflowCheckpointEvent(
                         "edge_taken",
                         {"to": edge["to"], "condition_result": condition_result},
-                        node_key=node_key,
-                    )
+                        node_key,
+                        (edge["from"], edge["to"], condition_result),
+                    ))
                     if edge.get("push_files"):
                         # T6: record the push intent for the target node (executed at its run
                         # time by the run loop, gated by policy.file_handoff before any push).
@@ -1142,43 +1154,42 @@ class WorkflowRunner:
                     )
                 else:
                     if condition.get("type") == "max_iterations_below":
-                        self.db.append_workflow_event(run_id, "guard_tripped", condition_result, node_key=node_key)
-                    self.db.append_workflow_event(
-                        run_id,
+                        events.append(WorkflowCheckpointEvent("guard_tripped", condition_result, node_key))
+                    events.append(WorkflowCheckpointEvent(
                         "condition_skipped",
                         {"to": edge["to"], "condition_result": condition_result},
-                        node_key=node_key,
-                    )
+                        node_key,
+                    ))
 
-        def record_join_failure(node_key: str) -> None:
+        def record_join_failure(node_key: str, events: list[WorkflowCheckpointEvent]) -> None:
             for join_key, state in join_states.items():
                 if state.get("mode") != "quorum" or node_key not in state.get("upstream_nodes", []):
                     continue
                 failed = state.setdefault("failed_upstreams", [])
                 if node_key not in failed:
                     failed.append(node_key)
-                    self.db.append_workflow_event(
-                        run_id, "join_upstream_failed", {"join": join_key, "upstream": node_key}, node_key=join_key
-                    )
+                    events.append(WorkflowCheckpointEvent(
+                        "join_upstream_failed", {"join": join_key, "upstream": node_key}, join_key
+                    ))
                 possible = len(state["upstream_nodes"]) - len(failed)
                 if possible < state["quorum"] and len(state["completed_upstreams"]) < state["quorum"]:
                     state["state"] = "failed"
                     while join_key in ready:
                         ready.remove(join_key)
-                    self.db.append_workflow_event(
-                        run_id,
+                    events.append(WorkflowCheckpointEvent(
                         "join_quorum_impossible",
                         {
                             "quorum": state["quorum"],
                             "completed_upstreams": list(state["completed_upstreams"]),
                             "failed_upstreams": list(failed),
                         },
-                        node_key=join_key,
-                    )
+                        join_key,
+                    ))
 
         try:
             while ready:
                 runtime_node = None
+                run_error = None
                 try:
                     with self._thread_lock:
                         if self._stop_requested(run_id, ready, counters):
@@ -1317,56 +1328,76 @@ class WorkflowRunner:
                             )
                         else:
                             output_artifacts = self._store_output_artifact(run_id, node, job, artifacts)
-                    self.db.update_workflow_node(
-                        runtime_node["id"],
-                        state="succeeded",
-                        job_id=job["id"] if job else None,
-                        output_artifacts=output_artifacts,
-                        finished_at=now_iso(),
-                    )
-                    if node_key not in completed:
-                        completed.add(node_key)
-                        completed_nodes.append(node_key)
-                    if node.get("type") == "join":
-                        join_states[node_key]["state"] = "succeeded"
-                    event_payload: dict[str, Any] = {"output_artifacts": output_artifacts}
-                    if job:
-                        event_payload["job_id"] = job["id"]
-                    if manager_decision:
-                        event_payload["manager_decision"] = manager_decision
-                    else:
-                        if node.get("type") == "join":
-                            event_payload["join"] = join_states[node_key]
-                    self.db.append_workflow_event(
-                        run_id,
-                        "node_succeeded",
-                        event_payload,
-                        node_key=node_key,
-                    )
                 except _WorkflowCancelled:
                     if runtime_node:
                         self.db.update_workflow_node(runtime_node["id"], state="cancelled", finished_at=now_iso())
                     raise
                 except Exception as exc:
-                    if runtime_node:
-                        self.db.update_workflow_node(runtime_node["id"], state="failed", error=str(exc), finished_at=now_iso())
-                        self.db.append_workflow_event(run_id, "node_failed", {"error": str(exc)}, node_key=node_key)
-                        record_join_failure(node_key)
-                    if not runtime_node or policy.get("stop_on_first_failure", True):
+                    if not runtime_node:
                         raise
-                    failure = {"node": node_key, "error": str(exc)}
-                    if not any(item.get("node") == node_key for item in failed_nodes):
-                        failed_nodes.append(failure)
-                    counters["failure_summary"] = {
-                        "count": len(failed_nodes),
-                        "nodes": [item["node"] for item in failed_nodes],
+                    error = str(exc)
+                    node_fields = {"state": "failed", "error": error, "finished_at": now_iso()}
+                    events = [WorkflowCheckpointEvent("node_failed", {"error": error}, node_key)]
+                    record_join_failure(node_key, events)
+                    if policy.get("stop_on_first_failure", True):
+                        run_error = error
+                        if isinstance(exc, _WorkflowGuardTripped):
+                            events.append(WorkflowCheckpointEvent("guard_tripped", {"error": error}))
+                    else:
+                        failure = {"node": node_key, "error": error}
+                        if not any(item.get("node") == node_key for item in failed_nodes):
+                            failed_nodes.append(failure)
+                        counters["failure_summary"] = {
+                            "count": len(failed_nodes),
+                            "nodes": [item["node"] for item in failed_nodes],
+                        }
+                        events.append(WorkflowCheckpointEvent("failure_recorded", failure, node_key))
+                else:
+                    node_fields = {
+                        "state": "succeeded", "job_id": job["id"] if job else None,
+                        "output_artifacts": output_artifacts, "finished_at": now_iso(),
                     }
-                    self.db.append_workflow_event(run_id, "failure_recorded", failure, node_key=node_key)
-                    self.db.update_workflow_run(run_id, current_nodes=ready, counters=counters)
-                    continue
+                    if node_key not in completed:
+                        completed.add(node_key)
+                        completed_nodes.append(node_key)
+                    event_payload: dict[str, Any] = {"output_artifacts": output_artifacts}
+                    if job:
+                        event_payload["job_id"] = job["id"]
+                    if manager_decision:
+                        event_payload["manager_decision"] = manager_decision
+                    if node_type == "join":
+                        join_states[node_key]["state"] = "succeeded"
+                        # Scheduling a cycle can reset this join before the event is written.
+                        event_payload["join"] = dict(join_states[node_key])
+                    events = [WorkflowCheckpointEvent("node_succeeded", event_payload, node_key)]
+                    schedule_outgoing(node_key, node, manager_decision, events)
 
-                schedule_outgoing(node_key, node, manager_decision)
-                self.db.update_workflow_run(run_id, current_nodes=ready, counters=counters)
+                try:
+                    finished = self.db.checkpoint_workflow_node(
+                        run_id, runtime_node["id"], node_fields, events, ready, counters, run_error=run_error,
+                    )
+                except Exception as exc:
+                    try:
+                        self.db.update_workflow_node(
+                            runtime_node["id"], state="failed", error=str(exc), finished_at=now_iso(),
+                        )
+                    except Exception:
+                        LOGGER.exception("failed to mark workflow attempt %s failed", runtime_node["id"])
+                    try:
+                        self.db.append_workflow_event(run_id, "node_failed", {"error": str(exc)}, node_key=node_key)
+                    except Exception:
+                        LOGGER.exception("failed to append node_failed event for workflow attempt %s", runtime_node["id"])
+                    # The transaction rolled back. Keep the persisted progress and count
+                    # the jobs already run, without publishing the discarded queue/joins.
+                    persisted = self.db.get_workflow_run(run_id) or run
+                    persisted_counters = persisted.get("counters") or {}
+                    persisted_counters["jobs_started"] = counters["jobs_started"]
+                    self._finish_run(run_id, "failed", persisted_counters, str(exc), allowed_from=("running", "paused"))
+                    return self.db.get_workflow_run(run_id) or run
+                if run_error is not None:
+                    if finished:
+                        self._after_run_finished(run_id)
+                    return self.db.get_workflow_run(run_id) or run
 
             if (self.db.get_workflow_run(run_id) or {}).get("state") == "cancelled":
                 return self.db.get_workflow_run(run_id) or run
@@ -1432,21 +1463,10 @@ class WorkflowRunner:
         error: str | None = None,
         allowed_from: tuple[str, ...] = ("running",),
     ) -> None:
-        won = self.db.finalize_workflow_run(
-            run_id,
-            state,
-            allowed_from=allowed_from,
-            current_nodes=[],
-            counters=counters,
-            error=error,
-            finished_at=now_iso(),
-        )
-        if not won:
-            # The run is no longer in an allowed source state — a concurrent cancel, pause, or
-            # human gate moved it. Do NOT overwrite that state or double-emit run_finished/usage.
-            # (A pause that lands during the last node leaves the run paused; resume finishes it.)
-            return
-        self.db.append_workflow_event(run_id, "run_finished", {"state": state, "error": error})
+        if self.db.finish_workflow_run(run_id, state, counters, error, allowed_from):
+            self._after_run_finished(run_id)
+
+    def _after_run_finished(self, run_id: str) -> None:
         self._record_workflow_usage(run_id)
         self._notify_run_completed(run_id)
 

@@ -358,7 +358,7 @@ acceptance of their ADRs. The separately approved B1 can proceed.
 
 ---
 
-## Stage B1 — Engine bug fixes (recovery replay + completion-delivery reconciliation)
+## Stage B1 — Restart recovery, atomic checkpoints and completion delivery
 
 ```text
 Apply the Shared Preamble and plan §5 B1. Use a separate branch, for example
@@ -370,8 +370,9 @@ Grep these names if anchors move:
 - atlas/workflows.py: WorkflowRunner.pause_run, reconcile_runs, _mark_recovery_required,
   resume_run, _execute_run and _reserve_and_submit_job. Inspect persisted
   workflow_runs.current_nodes and workflow_nodes attempts/job links.
-- atlas/db.py: Database.runs_missing_webhook_delivery, _insert_delivery and
-  claim_delivery. atlas/outbound.py: OutboundService.reconcile,
+- atlas/db.py: Database.checkpoint_workflow_node, finish_workflow_run,
+  list_workflow_runs_for_reconciliation, runs_missing_webhook_delivery,
+  _insert_delivery and claim_delivery. atlas/outbound.py: OutboundService.reconcile,
   deliver_run_completion, deliver_approval_overdue and _completion_delivery_id.
 
 On restart, reconciliation moves a run paused with an in-flight worker or manager
@@ -380,13 +381,35 @@ record, so a plain POST /api/workflow-runs/{run_id}/resume returns the existing 
 "workflow run requires explicit retry_interrupted authorization" with the current
 error and response shapes.
 
-For paused-run replay, extend scripts/check_workflows.py::check_recovery with a
+For paused-run replay, extend scripts/check_workflows.py::check_paused_attempt_recovery with a
 paused in-flight worker and manager, a reopened DB/fresh runtime, startup reconcile, refusal
 of plain resume with no new job, then explicit authorized retry with
 recovery events and audit. Preserve ordinary resume of a held/clean pause.
 Restore the unconditional paused-run skip as one mutation. Independently
 bypass explicit authorization on the paused restart path. Each must turn
 the check red.
+
+The owner approved the atomic terminal checkpoint on 2026-12-01. Commit the
+node outcome, events and edges, and queue and counters in one transaction,
+including the failed run and run_finished event on stop-on-first-failure.
+Use check_terminal_checkpoint_recovery for crash cuts of successful visits and
+failed visits in both failure modes and both running and paused runs. Split
+each of the three paths into separate commits as separate mutations. Use
+check_budget_and_failure_policy to assert the persisted failed run, exact
+run_finished error payload, one workflow run usage event and one completion
+notification. Drop finished_at, queue clearing, counters, the payload error
+and each completion side effect individually. In check_joins_and_fan_out, use
+a direct join self-loop to catch replacing the snapshot with the live dict.
+Use check_terminal_checkpoint_write_error to catch an unclosed attempt or a
+resumable paused run after an injected checkpoint rollback.
+
+In check_cancel_interrupted_callback, verify cancel_run requests cancellation
+of active jobs linked to interrupted attempts. Remove the interrupted-attempt
+handling as a mutation. In check_clean_pause_recovery, seed a stale running
+attempt for a completed node and remove the completed-node skip as a mutation.
+In check_paused_attempt_recovery, prove the state-filtered reconciliation scan
+finds an older paused run behind terminal history. Reintroduce the capped scan
+and remove the state filter as separate mutations.
 
 For completion-delivery reconciliation, extend the restart case in scripts/check_outbound.py::main.
 Leave a real approval_overdue delivery on a webhook run whose completion

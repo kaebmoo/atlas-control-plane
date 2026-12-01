@@ -206,6 +206,7 @@ stateDiagram-v2
   running --> failed: node failure or guard trips
   running --> cancelled: Cancel
   running --> recovery_required: Atlas restart mid-run
+  paused --> recovery_required: Atlas restart with an in-flight node
   recovery_required --> running: Retry interrupted
   succeeded --> [*]
   failed --> [*]

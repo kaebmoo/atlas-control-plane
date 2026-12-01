@@ -251,13 +251,17 @@ class AtlasRuntime:
         # OB-1 restart recovery: no delivery-attempt thread survives a restart either. Off the
         # main thread since a large backlog of stuck/missing deliveries could otherwise block
         # server startup for as long as their retry loops take.
-        threading.Thread(target=self.outbound.reconcile, name="atlas-outbound-reconcile", daemon=True).start()
+        self._outbound_stop = threading.Event()
+        self._outbound_thread = threading.Thread(
+            target=self.outbound.reconcile, args=(self._outbound_stop,), name="atlas-outbound-reconcile", daemon=True,
+        )
+        self._outbound_thread.start()
 
     def close(self) -> None:
-        """Stop this runtime's perpetual background threads (today: the callback reaper).
-        Checks MUST call this before their TemporaryDirectory exits — a reaper sweep firing
-        mid-rmtree re-creates the SQLite file and fails teardown ("Directory not empty")."""
+        """Stop startup outbound reconciliation and the callback reaper before DB teardown."""
+        self._outbound_stop.set()
         self.jobs.stop_callback_reaper()
+        self._outbound_thread.join(timeout=10)
 
 
 class AtlasHttpServer(ThreadingHTTPServer):
