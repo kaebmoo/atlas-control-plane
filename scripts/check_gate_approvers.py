@@ -6,6 +6,7 @@ import copy
 import hashlib
 import hmac
 import json
+import secrets
 import sys
 import threading
 import time
@@ -29,7 +30,7 @@ from check_auth import WORKER_TOKEN, MockThClawsHandler
 from check_lib import request, request_json
 
 LEGACY_TOKEN = "gate-check-legacy-token"
-PASSWORD = "gate-check-password"
+PASSWORD = secrets.token_urlsafe(18)  # fixture accounts in a temp DB; generated per run
 ME = "/api/me"
 NON_ASCII_BEARER = "Bearer é".encode("latin-1")
 SECRET = "gate-check-secret"
