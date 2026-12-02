@@ -37,7 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inspection are marked `E2 hermetic-only:` in the matrix. New gate check
   `scripts/check_governance_proof.py`. Read-only jobs carry the model pinned in the package's
   `agentspec.json` (the export's `node_template.model`), because a deployed package does not
-  name its model and the worker would otherwise fall back to its own default.
+  name its model and the worker would otherwise fall back to its own default. First live
+  evidence: `docs/evidence/2026-12-02-atlas-2187a6b-thclaws-0.146.0.{md,json}` (14/14 pass on
+  a single-machine loopback setup).
 - **Gate-required workers** (plan stage G4, [ADR 0004](docs/adr/0004-gate-required-workers.md)):
   an admin can mark a worker registry entry with
   `POST /api/workers/{worker_id}/gate-required` (`{"gate_required": true|false}`, audited as
