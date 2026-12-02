@@ -17,6 +17,8 @@ from atlas.app import AtlasHttpServer, AtlasRuntime
 from atlas.config import Config
 from atlas.db import Database, now_iso
 from atlas.jobs import JobManager
+import atlas.thclaws_client as thclaws_client
+from atlas.thclaws_client import ThClawsClient, ThClawsError, _read_bounded
 
 # Flipped by the health check to simulate a healthy vs reachable-but-unhealthy worker.
 WORKER_OK = {"value": True}
@@ -335,6 +337,78 @@ def check_stream_deadline_bytedrip(db: Database) -> None:
         assert final["state"] == "failed", f"byte-drip must fail, got {final['state']}"
         assert elapsed < 4, f"deadline must cut the drip promptly (not the 30s socket timeout); took {elapsed:.2f}s"
         _await_threads_drained(manager)
+    finally:
+        mock.shutdown()
+        mock.server_close()
+
+
+def check_quiet_stream_idle_error() -> None:
+    """A silent stream and bounded body read must report timeouts as ThClawsError.
+    (Mutation: put back `continue` on TimeoutError in iter_sse or _read_bounded → the next
+    read raises OSError 'cannot read from timed out object' → red.)"""
+
+    class QuietStreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            try:
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b"data: first\n\n")
+                self.wfile.flush()
+                time.sleep(2.5)
+                self.wfile.write(b"data: second\n\n")
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+        def do_GET(self) -> None:
+            try:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.flush()
+                time.sleep(2.5)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+    mock = ThreadingHTTPServer(("127.0.0.1", 0), QuietStreamHandler)
+    threading.Thread(target=mock.serve_forever, daemon=True).start()
+    try:
+        host, port = mock.server_address
+        base_url = f"http://{host}:{port}"
+        start = time.monotonic()
+        events = []
+        try:
+            for event in ThClawsClient(base_url, timeout=1).run_agent_stream(
+                prompt="x", stream_deadline=time.monotonic() + 10
+            ):
+                events.append(event.data)
+        except ThClawsError as exc:
+            assert "idle" in str(exc), f"expected idle error, got {exc!r}"
+        except Exception as exc:
+            raise AssertionError(f"expected ThClawsError for quiet stream, got {exc!r}") from exc
+        else:
+            raise AssertionError("quiet stream must raise ThClawsError")
+        assert events == ["first"], f"expected first event before idle timeout, got {events!r}"
+        assert time.monotonic() - start < 5, "quiet stream must fail well before its deadline"
+
+        with urllib.request.urlopen(base_url + "/healthz", timeout=1) as resp:
+            original_response_socket = thclaws_client._response_socket
+            thclaws_client._response_socket = lambda _r: None
+            try:
+                try:
+                    _read_bounded(resp, 1 << 20, time.monotonic() + 10)
+                except ThClawsError:
+                    pass
+                except Exception as exc:
+                    raise AssertionError(f"expected ThClawsError for quiet body, got {exc!r}") from exc
+                else:
+                    raise AssertionError("quiet body must raise ThClawsError")
+            finally:
+                thclaws_client._response_socket = original_response_socket
     finally:
         mock.shutdown()
         mock.server_close()
@@ -843,6 +917,7 @@ def main() -> None:
         check_comment_flood_bounded(Database(Path(tmp) / "comment.sqlite"))
         check_legacy_tool_payload_redacted_on_read(Path(tmp))
         check_stream_deadline_bytedrip(Database(Path(tmp) / "drip.sqlite"))
+        check_quiet_stream_idle_error()
         check_stream_deadline_header_drip(Database(Path(tmp) / "hdrdrip.sqlite"))
         check_reconcile_cancelled(Database(Path(tmp) / "reconcancel.sqlite"))
         check_submit_routing_failure_no_orphan(Database(Path(tmp) / "orphan.sqlite"))
