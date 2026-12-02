@@ -121,6 +121,9 @@
   residual risks (owner + re-open trigger), and the definition-of-done stop criterion
 - [Governance Guarantee Matrix](specs/guarantee-matrix.md) — governance claims, enforcement
   levels, gate evidence, and explicit limits
+- [Governance proof harness](../poc/governance_proof/README.md) — one scenario per matrix row
+  that can be shown end to end; `--mock` self-test and the operator runbook for a `--live`
+  evidence run written to `docs/evidence/`
 - [Low-findings backlog](specs/backlog.md) — Low items that do not block sign-off (DoD #7),
   each with an owner and a promote-to-work trigger
 - [Workflow Definition JSON Schema](specs/workflow-definition.schema.json)

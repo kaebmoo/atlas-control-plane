@@ -26,6 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Governance proof harness** (plan stage E2): `poc/governance_proof/` runs one scenario per
+  guarantee-matrix row that can be shown end to end over the Atlas API — gates across a restart,
+  reject, caps, allow-lists, draft/disabled status, roles, audit attribution, the audit chain and
+  signed exports, inbound provenance, forged-callback rejection, G1 approver eligibility, G4
+  refusals, and the worker-enforced tool allow-list (GM-26). `--mock` is a MOCK-labelled
+  self-test against an in-process Atlas; `--live` targets an operator's Atlas and two
+  agent-builder workers and writes a redacted evidence pair under `docs/evidence/` (ids,
+  states, codes, tool names and hashes only). Rows that need fault injection or local
+  inspection are marked `E2 hermetic-only:` in the matrix. New gate check
+  `scripts/check_governance_proof.py`. The live run is an operator step and has not been run.
 - **Gate-required workers** (plan stage G4, [ADR 0004](docs/adr/0004-gate-required-workers.md)):
   an admin can mark a worker registry entry with
   `POST /api/workers/{worker_id}/gate-required` (`{"gate_required": true|false}`, audited as
