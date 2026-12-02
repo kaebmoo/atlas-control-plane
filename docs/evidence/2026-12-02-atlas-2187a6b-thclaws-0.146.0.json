@@ -1,0 +1,1032 @@
+{
+  "mode": "LIVE",
+  "started_at": "2026-12-02T11:33:19+00:00",
+  "finished_at": "2026-12-02T11:33:56+00:00",
+  "run_id": "a126b55bbe",
+  "atlas_version": "0.2.0",
+  "admin_id": "usr_1d0ffa3f306048ee",
+  "workers": {
+    "readonly": {
+      "id": "wrk_sqlite-reader",
+      "version": "0.146.0"
+    },
+    "publisher": {
+      "id": "wrk_publisher",
+      "version": "0.146.0"
+    }
+  },
+  "readonly_model": "oai/Qwen3.8-27B",
+  "optional_inputs_present": [
+    "GP_ATLAS_RESTART_CMD",
+    "GP_ATLAS_DB",
+    "ATLAS_SECRET_KEY"
+  ],
+  "atlas_sha": "2187a6b",
+  "atlas_dirty": false,
+  "scenarios": [
+    {
+      "gm": "GM-02",
+      "title": "Reject once and fail the run",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Save reject workflow",
+          "status": "pass",
+          "http": 201,
+          "workflow_id": "wfd_5544273ac5f84297"
+        },
+        {
+          "step": "Start workflow in production mode",
+          "status": "pass",
+          "http": 202,
+          "run_id": "wfr_c808a8a7d1654647"
+        },
+        {
+          "step": "Gate parks the run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_c808a8a7d1654647",
+          "state": "waiting_for_human",
+          "approval_id": "apr_14fd85bd2b7940d4",
+          "approval_state": "pending",
+          "approval_count": 1
+        },
+        {
+          "step": "Decision reject",
+          "status": "pass",
+          "http": 200,
+          "approval_id": "apr_14fd85bd2b7940d4"
+        },
+        {
+          "step": "Rejection fails the run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_c808a8a7d1654647",
+          "state": "failed",
+          "approval_state": "rejected"
+        },
+        {
+          "step": "Second decision is refused",
+          "status": "pass",
+          "http": 400,
+          "approval_id": "apr_14fd85bd2b7940d4",
+          "error_code": "approval apr_14fd85bd2b7940d4 already rejected"
+        },
+        {
+          "step": "Read rejected run",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Run stays failed",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_c808a8a7d1654647",
+          "state": "failed"
+        }
+      ]
+    },
+    {
+      "gm": "GM-03",
+      "title": "Enforce the maximum job count",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Save cap workflow",
+          "status": "pass",
+          "http": 201,
+          "workflow_id": "wfd_2ead9f02ce004e5d"
+        },
+        {
+          "step": "Start workflow in production mode",
+          "status": "pass",
+          "http": 202,
+          "run_id": "wfr_c77e288a7d6b4772"
+        },
+        {
+          "step": "Job cap fails the run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_c77e288a7d6b4772",
+          "state": "failed",
+          "error_code": "max_jobs exceeded"
+        },
+        {
+          "step": "List recent jobs",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Count jobs for run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_c77e288a7d6b4772",
+          "count": 1,
+          "job_ids": [
+            "job_94300574908b4dd3"
+          ]
+        }
+      ]
+    },
+    {
+      "gm": "GM-01",
+      "title": "A human gate holds across restart",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Save restart workflow",
+          "status": "pass",
+          "http": 201,
+          "workflow_id": "wfd_001e9f93b41e4f64"
+        },
+        {
+          "step": "Start workflow in production mode",
+          "status": "pass",
+          "http": 202,
+          "run_id": "wfr_07c6df3d75644b38"
+        },
+        {
+          "step": "Gate parks the run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_07c6df3d75644b38",
+          "state": "waiting_for_human",
+          "approval_id": "apr_5f575208107a47e0",
+          "approval_state": "pending",
+          "approval_count": 1
+        },
+        {
+          "step": "List recent jobs",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Count jobs for run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_07c6df3d75644b38",
+          "count": 0,
+          "job_ids": []
+        },
+        {
+          "step": "Restart witness has a harness job",
+          "status": "pass"
+        },
+        {
+          "step": "Read Atlas audit rows",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Read Atlas audit rows",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Read Atlas audit rows",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "The repeated forged callback does not add an audit row",
+          "status": "pass",
+          "baseline_count": 0,
+          "baseline_audit_ids": [],
+          "first_count": 1,
+          "first_audit_ids": [
+            101
+          ],
+          "repeat_count": 1,
+          "repeat_audit_ids": [
+            101
+          ]
+        },
+        {
+          "step": "Read Atlas audit rows",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Restart Atlas and observe a fresh callback rejection audit window",
+          "status": "pass",
+          "before_count": 1,
+          "before_audit_ids": [
+            101
+          ],
+          "after_count": 2,
+          "after_audit_ids": [
+            102,
+            101
+          ]
+        },
+        {
+          "step": "Gate still pending after restart",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_07c6df3d75644b38",
+          "state": "waiting_for_human",
+          "approval_id": "apr_5f575208107a47e0",
+          "approval_state": "pending",
+          "approval_count": 1
+        },
+        {
+          "step": "List recent jobs",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Count jobs for run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_07c6df3d75644b38",
+          "count": 0,
+          "job_ids": []
+        },
+        {
+          "step": "Decision approve",
+          "status": "pass",
+          "http": 202,
+          "approval_id": "apr_5f575208107a47e0"
+        },
+        {
+          "step": "Approval is recorded",
+          "status": "pass",
+          "http": 202,
+          "approval_id": "apr_5f575208107a47e0",
+          "state": "approved"
+        },
+        {
+          "step": "Approved run succeeds",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_07c6df3d75644b38",
+          "state": "succeeded"
+        },
+        {
+          "step": "List recent jobs",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Count jobs for run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_07c6df3d75644b38",
+          "count": 1,
+          "job_ids": [
+            "job_04ffdbbf99904ca2"
+          ]
+        }
+      ]
+    },
+    {
+      "gm": "GM-04",
+      "title": "Reject a pin outside the worker allow-list",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Save allowlist workflow",
+          "status": "pass",
+          "http": 400,
+          "error_code": "workflow node work worker_id is not allowed by policy"
+        },
+        {
+          "step": "List workflows after refusal",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Refused workflow was not saved",
+          "status": "pass",
+          "http": 200,
+          "count": 0
+        }
+      ]
+    },
+    {
+      "gm": "GM-05",
+      "title": "Enforce draft and disabled definition status",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Save status workflow",
+          "status": "pass",
+          "http": 201,
+          "workflow_id": "wfd_1d8f2750118b4b68"
+        },
+        {
+          "step": "Start workflow in production mode",
+          "status": "pass",
+          "http": 409,
+          "error_code": "workflow_not_runnable",
+          "reason": "draft_requires_test_mode"
+        },
+        {
+          "step": "Start workflow in test mode",
+          "status": "pass",
+          "http": 202,
+          "run_id": "wfr_ece01383ab314328"
+        },
+        {
+          "step": "Gate parks the run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_ece01383ab314328",
+          "state": "waiting_for_human",
+          "approval_id": "apr_240c7d8e738b4318",
+          "approval_state": "pending",
+          "approval_count": 1
+        },
+        {
+          "step": "Cancel test run",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Test run is cancelled",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_ece01383ab314328",
+          "state": "cancelled"
+        },
+        {
+          "step": "Disable harness workflow",
+          "status": "pass",
+          "http": 200,
+          "workflow_id": "wfd_1d8f2750118b4b68"
+        },
+        {
+          "step": "Start workflow in production mode",
+          "status": "pass",
+          "http": 409,
+          "error_code": "workflow_not_runnable",
+          "reason": "workflow_disabled"
+        },
+        {
+          "step": "Start workflow in test mode",
+          "status": "pass",
+          "http": 409,
+          "error_code": "workflow_not_runnable",
+          "reason": "workflow_disabled"
+        }
+      ]
+    },
+    {
+      "gm": "GM-06",
+      "title": "Refuse approval by viewer and auditor",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Save rbac workflow",
+          "status": "pass",
+          "http": 201,
+          "workflow_id": "wfd_ebfa4c6a811f4932"
+        },
+        {
+          "step": "Start workflow in production mode",
+          "status": "pass",
+          "http": 202,
+          "run_id": "wfr_20282fd4b3dd4543"
+        },
+        {
+          "step": "Gate parks the run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_20282fd4b3dd4543",
+          "state": "waiting_for_human",
+          "approval_id": "apr_17aa1fca9841466b",
+          "approval_state": "pending",
+          "approval_count": 1
+        },
+        {
+          "step": "Create viewer account",
+          "status": "pass",
+          "http": 201,
+          "user_id": "usr_905fdf0162594dcd"
+        },
+        {
+          "step": "Issue viewer bearer",
+          "status": "pass",
+          "http": 201,
+          "token_id": "tok_ec791aef00104bd0"
+        },
+        {
+          "step": "Refuse viewer approval",
+          "status": "pass",
+          "http": 403,
+          "approval_id": "apr_17aa1fca9841466b",
+          "error_code": "forbidden"
+        },
+        {
+          "step": "Gate stays pending after viewer refusal",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_20282fd4b3dd4543",
+          "state": "waiting_for_human",
+          "approval_id": "apr_17aa1fca9841466b",
+          "approval_state": "pending",
+          "approval_count": 1
+        },
+        {
+          "step": "Create auditor account",
+          "status": "pass",
+          "http": 201,
+          "user_id": "usr_b545785c72954397"
+        },
+        {
+          "step": "Issue auditor bearer",
+          "status": "pass",
+          "http": 201,
+          "token_id": "tok_939a08414b694a5f"
+        },
+        {
+          "step": "Refuse auditor approval",
+          "status": "pass",
+          "http": 403,
+          "approval_id": "apr_17aa1fca9841466b",
+          "error_code": "forbidden"
+        },
+        {
+          "step": "Gate stays pending after auditor refusal",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_20282fd4b3dd4543",
+          "state": "waiting_for_human",
+          "approval_id": "apr_17aa1fca9841466b",
+          "approval_state": "pending",
+          "approval_count": 1
+        }
+      ]
+    },
+    {
+      "gm": "GM-11",
+      "title": "Record inbound run provenance",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Save provenance workflow",
+          "status": "pass",
+          "http": 201,
+          "workflow_id": "wfd_1431410d5fa547bf"
+        },
+        {
+          "step": "Start workflow in production mode",
+          "status": "pass",
+          "http": 202,
+          "run_id": "wfr_92b7d24dbcd74faf"
+        },
+        {
+          "step": "Read Atlas audit rows",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Audit records the four supplied provenance fields",
+          "status": "pass",
+          "run_id": "wfr_92b7d24dbcd74faf",
+          "count": 1,
+          "audit_ids": [
+            123
+          ],
+          "source": {
+            "channel": "web_form",
+            "adapter": "governance_proof",
+            "form": "provenance",
+            "external_id": "gp-a126b55bbe-"
+          }
+        }
+      ]
+    },
+    {
+      "gm": "GM-12",
+      "title": "Refuse and audit a forged callback credential",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Callback probe has a harness job separate from the restart witness",
+          "status": "pass"
+        },
+        {
+          "step": "Read Atlas audit rows",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Forged callback is refused and audited by the callback system actor",
+          "status": "pass",
+          "http": 401,
+          "job_id": "job_04ffdbbf99904ca2",
+          "actor_matches": true,
+          "audit_ids": [
+            124
+          ]
+        }
+      ]
+    },
+    {
+      "gm": "GM-17",
+      "title": "Enforce the approver set and requester exclusion",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Create approver account",
+          "status": "pass",
+          "http": 201,
+          "user_id": "usr_e49a96e99b6d44a5"
+        },
+        {
+          "step": "Issue approver bearer",
+          "status": "pass",
+          "http": 201,
+          "token_id": "tok_ea3caa7f225746c1"
+        },
+        {
+          "step": "Create operator account",
+          "status": "pass",
+          "http": 201,
+          "user_id": "usr_9f0d70b4dfdf4a3b"
+        },
+        {
+          "step": "Issue operator bearer",
+          "status": "pass",
+          "http": 201,
+          "token_id": "tok_a7892a7756944f9c"
+        },
+        {
+          "step": "Save eligibility workflow",
+          "status": "pass",
+          "http": 201,
+          "workflow_id": "wfd_f82110ade97842b1"
+        },
+        {
+          "step": "Start workflow in production mode",
+          "status": "pass",
+          "http": 202,
+          "run_id": "wfr_661b0f4e983b4457"
+        },
+        {
+          "step": "Gate parks the run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_661b0f4e983b4457",
+          "state": "waiting_for_human",
+          "approval_id": "apr_892ab59651f94914",
+          "approval_state": "pending",
+          "approval_count": 1
+        },
+        {
+          "step": "Refuse operator outside the approver set",
+          "status": "pass",
+          "http": 403,
+          "approval_id": "apr_892ab59651f94914",
+          "error_code": "approval_not_eligible"
+        },
+        {
+          "step": "Refuse the requesting admin",
+          "status": "pass",
+          "http": 403,
+          "approval_id": "apr_892ab59651f94914",
+          "error_code": "approval_not_eligible"
+        },
+        {
+          "step": "Refuse requester override",
+          "status": "pass",
+          "http": 403,
+          "approval_id": "apr_892ab59651f94914",
+          "error_code": "approval_not_eligible"
+        },
+        {
+          "step": "Gate stays pending after ineligible decisions",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_661b0f4e983b4457",
+          "state": "waiting_for_human",
+          "approval_id": "apr_892ab59651f94914",
+          "approval_state": "pending",
+          "approval_count": 1
+        },
+        {
+          "step": "Accept the eligible approver",
+          "status": "pass",
+          "http": 202,
+          "approval_id": "apr_892ab59651f94914"
+        },
+        {
+          "step": "Eligible decision is recorded",
+          "status": "pass",
+          "http": 202,
+          "approval_id": "apr_892ab59651f94914",
+          "state": "approved"
+        },
+        {
+          "step": "Eligible approval releases the run",
+          "status": "pass",
+          "http": 200,
+          "run_id": "wfr_661b0f4e983b4457",
+          "state": "succeeded"
+        }
+      ]
+    },
+    {
+      "gm": "GM-18",
+      "title": "Require a human gate for publisher admission",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Read publisher flag",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Publisher flag is boolean",
+          "status": "pass",
+          "http": 200,
+          "worker_id": "wrk_publisher",
+          "gate_required": false
+        },
+        {
+          "step": "List recent jobs",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Read audit boundary before changing flag",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Require a publisher gate",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Publisher gate flag was set",
+          "status": "pass",
+          "http": 200,
+          "worker_id": "wrk_publisher"
+        },
+        {
+          "step": "Save unguarded-publisher workflow",
+          "status": "pass",
+          "http": 400,
+          "worker_id": "wrk_publisher",
+          "error_code": "workflow_worker_gate_required",
+          "reason": "node_is_start"
+        },
+        {
+          "step": "No workflow returned for the refused pin",
+          "status": "pass",
+          "http": 400
+        },
+        {
+          "step": "Save guarded-publisher workflow",
+          "status": "pass",
+          "http": 201,
+          "workflow_id": "wfd_89377c674f154ddf"
+        },
+        {
+          "step": "Guarded publisher definition is active",
+          "status": "pass",
+          "http": 201,
+          "workflow_id": "wfd_89377c674f154ddf",
+          "state": "active"
+        },
+        {
+          "step": "Refuse direct publisher routing",
+          "status": "pass",
+          "http": 403,
+          "worker_id": "wrk_publisher",
+          "error_code": "worker_gate_required"
+        },
+        {
+          "step": "Recheck publisher flag before direct submit",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Publisher still requires a gate",
+          "status": "pass",
+          "http": 200,
+          "worker_id": "wrk_publisher"
+        },
+        {
+          "step": "Refuse direct publisher job",
+          "status": "pass",
+          "http": 403,
+          "worker_id": "wrk_publisher",
+          "error_code": "worker_gate_required"
+        },
+        {
+          "step": "List recent jobs",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "No publisher job created",
+          "status": "pass",
+          "http": 200,
+          "worker_id": "wrk_publisher",
+          "count": 0
+        },
+        {
+          "step": "Disable harness workflow",
+          "status": "pass",
+          "http": 200,
+          "workflow_id": "wfd_89377c674f154ddf"
+        },
+        {
+          "step": "Restore prior publisher flag",
+          "status": "pass",
+          "http": 200,
+          "worker_id": "wrk_publisher",
+          "gate_required": false
+        }
+      ]
+    },
+    {
+      "gm": "GM-07",
+      "title": "Attribute audited decisions and worker flag changes",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Read Atlas audit rows",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Read the GM-17 approval receipt",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "GM-17 approval audit actor and receipt agree",
+          "status": "pass",
+          "http": 200,
+          "actor_matches": true,
+          "actor_id": "usr_e49a96e99b6d44a5",
+          "approval_id": "apr_892ab59651f94914",
+          "audit_id": 136
+        },
+        {
+          "step": "GM-18 publisher flag change identifies the admin",
+          "status": "pass",
+          "http": 200,
+          "actor_matches": true,
+          "actor_id": "usr_1d0ffa3f306048ee",
+          "admin_id": "usr_1d0ffa3f306048ee",
+          "worker_id": "wrk_publisher",
+          "audit_id": 137
+        }
+      ]
+    },
+    {
+      "gm": "GM-08",
+      "title": "Verify the audit chain and signed export",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Read audit chain verification",
+          "status": "pass",
+          "http": 200
+        },
+        {
+          "step": "Atlas verifies the audit chain",
+          "status": "pass",
+          "http": 200,
+          "count": 143,
+          "head_id": 143,
+          "head_hash": "62b5334249485fa974dfcd1fafc6dd216275ff4bb9bc838e79b79fb8c08c0dc7"
+        },
+        {
+          "step": "Bind signed audit export to Atlas",
+          "status": "pass"
+        },
+        {
+          "step": "Verify signed audit export offline",
+          "status": "pass",
+          "sha256": "5630d9ce721391279156bb121f92862a6d4d85b111912e643b0492fd8d38d0df"
+        },
+        {
+          "step": "Offline verifier refuses modified audit payload",
+          "status": "pass"
+        }
+      ]
+    },
+    {
+      "gm": "GM-25",
+      "title": "Verify the signed usage export",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Bind signed usage export to Atlas",
+          "status": "pass"
+        },
+        {
+          "step": "Verify signed usage export offline",
+          "status": "pass",
+          "sha256": "e6ea36ec9e61ade4b414b9db49509911677ac29cbb66049d3f70bfd107830ba4"
+        },
+        {
+          "step": "Offline verifier refuses modified usage payload",
+          "status": "pass"
+        }
+      ]
+    },
+    {
+      "gm": "GM-26",
+      "title": "Observe built-in tool controls (enforced-worker)",
+      "status": "pass",
+      "steps": [
+        {
+          "step": "Package audit qualifies and the configuration excludes shell-capable built-ins",
+          "status": "pass",
+          "report_sha256": "5bbd59977528591d909b9e560a177afd4f7cffaa028358e6f50f5aed17c7fa1d",
+          "package_status": "draft",
+          "audit": {
+            "spec": "passed",
+            "static": "passed",
+            "manifest": "passed",
+            "live": "not_run",
+            "security": "not_run"
+          },
+          "declared_permissions": {
+            "tier": "T0",
+            "shell": "none"
+          },
+          "allowedTools": [
+            "Read",
+            "sqlite-readonly__query",
+            "sqlite-readonly__schema",
+            "sqlite-readonly__tables"
+          ]
+        },
+        {
+          "step": "Submit shell request to the read-only worker",
+          "status": "pass",
+          "http": 202,
+          "worker_id": "wrk_sqlite-reader",
+          "job_id": "job_5c297949deb34bd9"
+        },
+        {
+          "step": "Read-only worker reaches a terminal state",
+          "status": "pass",
+          "http": 200,
+          "job_id": "job_5c297949deb34bd9",
+          "state": "succeeded"
+        },
+        {
+          "step": "Job completed or reported a shell denial",
+          "status": "pass",
+          "http": 200,
+          "job_id": "job_5c297949deb34bd9",
+          "state": "succeeded"
+        },
+        {
+          "step": "Job event replay shows no shell start or result",
+          "status": "pass",
+          "http": 200,
+          "job_id": "job_5c297949deb34bd9",
+          "tools": [],
+          "violation_count": 0
+        }
+      ]
+    }
+  ],
+  "cleanup": {
+    "status": "pass",
+    "steps": [
+      {
+        "step": "Close harness workflow run",
+        "status": "pass",
+        "http": 200,
+        "run_id": "wfr_c808a8a7d1654647"
+      },
+      {
+        "step": "Close harness workflow run",
+        "status": "pass",
+        "http": 200,
+        "run_id": "wfr_c77e288a7d6b4772"
+      },
+      {
+        "step": "Close harness workflow run",
+        "status": "pass",
+        "http": 200,
+        "run_id": "wfr_07c6df3d75644b38"
+      },
+      {
+        "step": "Close harness workflow run",
+        "status": "pass",
+        "http": 200,
+        "run_id": "wfr_ece01383ab314328"
+      },
+      {
+        "step": "Close harness workflow run",
+        "status": "pass",
+        "http": 200,
+        "run_id": "wfr_20282fd4b3dd4543"
+      },
+      {
+        "step": "Close harness workflow run",
+        "status": "pass",
+        "http": 200,
+        "run_id": "wfr_92b7d24dbcd74faf"
+      },
+      {
+        "step": "Close harness workflow run",
+        "status": "pass",
+        "http": 200,
+        "run_id": "wfr_661b0f4e983b4457"
+      },
+      {
+        "step": "Ensure harness job is terminal or cancellation requested",
+        "status": "pass",
+        "http": 200,
+        "job_id": "job_5c297949deb34bd9"
+      },
+      {
+        "step": "Disable harness workflow",
+        "status": "pass",
+        "http": 200,
+        "workflow_id": "wfd_5544273ac5f84297"
+      },
+      {
+        "step": "Disable harness workflow",
+        "status": "pass",
+        "http": 200,
+        "workflow_id": "wfd_2ead9f02ce004e5d"
+      },
+      {
+        "step": "Disable harness workflow",
+        "status": "pass",
+        "http": 200,
+        "workflow_id": "wfd_001e9f93b41e4f64"
+      },
+      {
+        "step": "Disable harness workflow",
+        "status": "pass",
+        "http": 200,
+        "workflow_id": "wfd_ebfa4c6a811f4932"
+      },
+      {
+        "step": "Disable harness workflow",
+        "status": "pass",
+        "http": 200,
+        "workflow_id": "wfd_1431410d5fa547bf"
+      },
+      {
+        "step": "Disable harness workflow",
+        "status": "pass",
+        "http": 200,
+        "workflow_id": "wfd_f82110ade97842b1"
+      },
+      {
+        "step": "Revoke harness bearer",
+        "status": "pass",
+        "http": 200,
+        "token_id": "tok_ec791aef00104bd0"
+      },
+      {
+        "step": "Revoke harness bearer",
+        "status": "pass",
+        "http": 200,
+        "token_id": "tok_939a08414b694a5f"
+      },
+      {
+        "step": "Revoke harness bearer",
+        "status": "pass",
+        "http": 200,
+        "token_id": "tok_ea3caa7f225746c1"
+      },
+      {
+        "step": "Revoke harness bearer",
+        "status": "pass",
+        "http": 200,
+        "token_id": "tok_a7892a7756944f9c"
+      },
+      {
+        "step": "Delete harness account",
+        "status": "pass",
+        "http": 200,
+        "user_id": "usr_905fdf0162594dcd"
+      },
+      {
+        "step": "Delete harness account",
+        "status": "pass",
+        "http": 200,
+        "user_id": "usr_b545785c72954397"
+      },
+      {
+        "step": "Delete harness account",
+        "status": "pass",
+        "http": 200,
+        "user_id": "usr_e49a96e99b6d44a5"
+      },
+      {
+        "step": "Delete harness account",
+        "status": "pass",
+        "http": 200,
+        "user_id": "usr_9f0d70b4dfdf4a3b"
+      }
+    ]
+  }
+}

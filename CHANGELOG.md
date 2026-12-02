@@ -26,6 +26,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **G1 + G4 in flow-designer** (plan stage U2, in the flow-designer repository): the gate
+  inspector edits gate `approvers`; Fleet shows the `gate_required` flag and lets an admin set
+  it; gate-required refusals (`403 worker_gate_required`, `400 workflow_worker_gate_required`)
+  get their own messages, anchored to the node in the editor, instead of reading as role
+  problems; run detail explains gate-required failures; firing a trigger states that the firer
+  becomes the requester. No Atlas code change.
+- **Governance proof harness** (plan stage E2): `poc/governance_proof/` runs one scenario per
+  guarantee-matrix row that can be shown end to end over the Atlas API — gates across a restart,
+  reject, caps, allow-lists, draft/disabled status, roles, audit attribution, the audit chain and
+  signed exports, inbound provenance, forged-callback rejection, G1 approver eligibility, G4
+  refusals, and the worker-enforced tool allow-list (GM-26). `--mock` is a MOCK-labelled
+  self-test against an in-process Atlas; `--live` targets an operator's Atlas and two
+  agent-builder workers and writes a redacted evidence pair under `docs/evidence/` (ids,
+  states, codes, tool names and hashes only). Rows that need fault injection or local
+  inspection are marked `E2 hermetic-only:` in the matrix. New gate check
+  `scripts/check_governance_proof.py`. Read-only jobs carry the model pinned in the package's
+  `agentspec.json` (the export's `node_template.model`), because a deployed package does not
+  name its model and the worker would otherwise fall back to its own default. First live
+  evidence: `docs/evidence/2026-12-02-atlas-2187a6b-thclaws-0.146.0.{md,json}` (14/14 pass on
+  a single-machine loopback setup).
 - **Gate-required workers** (plan stage G4, [ADR 0004](docs/adr/0004-gate-required-workers.md)):
   an admin can mark a worker registry entry with
   `POST /api/workers/{worker_id}/gate-required` (`{"gate_required": true|false}`, audited as
