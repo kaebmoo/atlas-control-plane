@@ -234,7 +234,7 @@ because EventSource authentication can place a bearer token in `?token=`.
 | `ATLAS_LOGIN_RATE_LIMIT_COOLDOWN_SECONDS` | `60` | `429` cooldown after the failed-attempt threshold; clients must obey `Retry-After`. |
 | `ATLAS_DB` | `./data/atlas.sqlite` | SQLite path; WAL mode is enabled automatically. |
 | `ATLAS_MAX_UPLOAD_BYTES` | `10485760` | Upload cap; mirror at the proxy. |
-| `ATLAS_REQUEST_TIMEOUT` | `30` | Worker request timeout (seconds, per recv). |
+| `ATLAS_REQUEST_TIMEOUT` | `30` | Worker request timeout (seconds, per recv) and stream idle limit: a stream with no bytes for this long fails the job. Keep it above the worker keepalive interval (thClaws sends one every 15 s). |
 | `ATLAS_MAX_STREAM_SECONDS` | `3600` | Overall wall-clock bound on a single worker stream; a slow/dripping worker is cut at this deadline. |
 | `ATLAS_MAX_JOB_OUTPUT_BYTES` | `16777216` | Cap on a single job's accumulated assistant output. |
 | `ATLAS_ARTIFACT_MAX_BYTES` | `314572800` (300 MiB) | Cap on total bytes of artifacts collected from a worker after a job/workflow node finishes. Clamped to the pinned thClaws upstream limit (300 MiB); a higher value is silently capped there. |

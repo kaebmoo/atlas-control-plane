@@ -307,7 +307,7 @@ index):
 | `?token=` only on SSE streams | `app.py:875-881` (GET + path ends `/events`) | match |
 | Secrets never returned | `_public_worker` pops `token` (`app.py:1216`); applied on every GET `/api/workers` path | match |
 | `ATLAS_LOOPBACK_NO_AUTH` off by default | `config.py:52` (`_bool_env(..., False)`) | match |
-| Worker SSE bounded (deadline / output cap / per-event cap) | `jobs.py:35-36,237-281` (3600s / 16 MiB); `iter_sse` chunked + 32 MiB cap (`thclaws_client.py:587-589`) | match |
+| Worker SSE bounded (deadline / output cap / per-event cap) | `jobs.py:35-36,237-281` (3600s / 16 MiB); `iter_sse` chunked + 32 MiB cap (`thclaws_client.py:588-590`) | match |
 | Tool/skill payloads never persisted (structural metadata only) | `project_structured_event` (`thclaws_client.py`) whitelists `{id,name,status,*_bytes,*_sha256}`; applied before `append_job_event` (`jobs.py`); **read path also redacts** legacy raw rows via `redact_tool_payload_for_read` in `_stream_job_events` (`app.py`); byte-scan tests (write + legacy read) in `check_jobs.py` | match |
 | Total worker output bounded (raw wire bytes) | `iter_sse(max_total_bytes=…)` caps CUMULATIVE bytes read at the source (`thclaws_client.py`), so data, framing/whitespace padding, comment and data-less frames all count; `JobManager` passes `max_output_bytes`; per-event 32 MiB cap + stream deadline still apply; flood tests (tool payload / event name / terminal / whitespace-padded / comment) in `check_jobs.py` | match |
 | Worker tokens encrypted at rest | `db.py:2056-2125` encrypt-then-MAC (HMAC-CTR, random nonce, domain-separated keys) | match |

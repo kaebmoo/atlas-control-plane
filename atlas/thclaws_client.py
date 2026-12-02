@@ -575,8 +575,9 @@ def _read_bounded(response: urllib.response.addinfourl, max_bytes: int, deadline
         _bound_recv(sock, remaining)
         try:
             chunk = read(8192)
-        except TimeoutError:
-            continue  # per-recv stall: just a tick to re-check the deadline
+        except TimeoutError as exc:
+            # SocketIO refuses further reads after a timeout, as in iter_sse.
+            raise ThClawsError("response body read timed out") from exc
         if not chunk:
             return bytes(chunks)
         chunks += chunk
@@ -593,9 +594,10 @@ def iter_sse(
     """Parse SSE frames from a CHUNKED read (not line iteration). Line iteration blocks in
     readline() until a newline, so a worker dripping bytes with no newline — or only `: ping`
     heartbeats — would pin the thread forever, evading a per-line/per-event deadline check.
-    Reading bounded chunks and checking the deadline per chunk bounds both: a drip delivers
-    data (chunk returns, deadline checked), a total stall hits the socket timeout (caught as a
-    deadline tick). The socket timeout comes from the client's request_timeout.
+    The socket timeout (client request_timeout / ATLAS_REQUEST_TIMEOUT) is the idle limit:
+    one timeout of silence raises ThClawsError ("worker stream idle"), since CPython's SocketIO
+    refuses reads after a timeout. Keep it above the worker keepalive interval (thClaws: 15s).
+    stream_deadline still bounds total duration, checked per chunk.
 
     `max_total_bytes` caps the CUMULATIVE raw bytes read across the whole stream. Enforced here,
     at the byte source, it bounds EVERY wire byte — data, `event:`/`data:` framing and its
@@ -612,16 +614,23 @@ def iter_sse(
     def _expired() -> bool:
         return stream_deadline is not None and time.monotonic() > stream_deadline
 
+    last_read = time.monotonic()
     while True:
         if _expired():
             raise ThClawsError("worker stream exceeded its deadline without completing")
         try:
             chunk = read(65536)
-        except TimeoutError:
-            # Socket read timed out (a quiet stream): just a tick to re-check the deadline.
-            continue
+        except TimeoutError as exc:
+            # Not a tick: SocketIO refuses further reads after a timeout.
+            if _expired():
+                raise ThClawsError("worker stream exceeded its deadline without completing") from exc
+            idle = time.monotonic() - last_read
+            raise ThClawsError(
+                f"worker stream idle for {idle:.0f}s: no bytes (not even a keepalive) within the request timeout"
+            ) from exc
         if not chunk:
             break  # EOF
+        last_read = time.monotonic()
         total += len(chunk)
         if max_total_bytes is not None and total > max_total_bytes:
             # Every wire byte counts here (comments, padding, framing, data-less frames), so no

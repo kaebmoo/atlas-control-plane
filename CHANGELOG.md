@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Quiet worker streams**: a stream silent for one `ATLAS_REQUEST_TIMEOUT` used to fail with
+  the confusing `OSError: cannot read from timed out object` because retrying after a socket
+  timeout could never work. It now fails with a clear "worker stream idle for N s" error; the
+  same fix applies to bounded body reads. thClaws sends a keepalive every 15 s, so the default
+  30 s is unaffected; set `ATLAS_REQUEST_TIMEOUT` above 15 s.
 - **Restart recovery of paused runs** (plan stage B1): a run paused while a worker or
   manager node was in flight no longer re-dispatches that node on a plain resume after an
   Atlas restart. Startup reconciliation moves it to `recovery_required`, and a plain
