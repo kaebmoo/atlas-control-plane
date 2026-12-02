@@ -26,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **G1 + G4 in flow-designer** (plan stage U2, in the flow-designer repository): the gate
+  inspector edits gate `approvers`; Fleet shows the `gate_required` flag and lets an admin set
+  it; gate-required refusals (`403 worker_gate_required`, `400 workflow_worker_gate_required`)
+  get their own messages, anchored to the node in the editor, instead of reading as role
+  problems; run detail explains gate-required failures; firing a trigger states that the firer
+  becomes the requester. No Atlas code change.
 - **Governance proof harness** (plan stage E2): `poc/governance_proof/` runs one scenario per
   guarantee-matrix row that can be shown end to end over the Atlas API — gates across a restart,
   reject, caps, allow-lists, draft/disabled status, roles, audit attribution, the audit chain and
