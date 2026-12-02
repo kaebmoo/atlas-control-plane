@@ -22,7 +22,8 @@ python3 -m py_compile \
   scripts/check_lib.py scripts/check_async_jobs.py scripts/check_worker_state.py \
   scripts/check_job_artifacts.py scripts/check_file_handoff.py scripts/check_dashboard_surfaces.py \
   scripts/check_headless.py scripts/check_workflow_status.py scripts/serve_ui.py \
-  scripts/check_audit_chain.py
+  scripts/check_audit_chain.py scripts/check_governance_proof.py \
+  poc/governance_proof/setup.py poc/governance_proof/run.py poc/governance_proof/mock_worker.py
 
 node --check atlas/static/app.js
 
@@ -64,5 +65,6 @@ python3 scripts/check_dashboard_surfaces.py  # T1/T3/T9a/T9b web surfaces: usage
 python3 scripts/check_headless.py     # headless API/UI split: ATLAS_SERVE_UI, CORS allowlist, API_BASE wiring, dev UI server
 python3 notify/check_notify.py        # notify sidecar: raw-byte HMAC, durable dedup, routing walk-down, channel fan-out isolation
 python3 scripts/check_audit_chain.py  # G2: tamper-evident audit chain, signed export and attribution
+python3 scripts/check_governance_proof.py  # E2: governance proof registry and mock evidence
 
 echo "=== completion gate GREEN ==="
