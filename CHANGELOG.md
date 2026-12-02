@@ -35,7 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent-builder workers and writes a redacted evidence pair under `docs/evidence/` (ids,
   states, codes, tool names and hashes only). Rows that need fault injection or local
   inspection are marked `E2 hermetic-only:` in the matrix. New gate check
-  `scripts/check_governance_proof.py`. The live run is an operator step and has not been run.
+  `scripts/check_governance_proof.py`. Read-only jobs carry the model pinned in the package's
+  `agentspec.json` (the export's `node_template.model`), because a deployed package does not
+  name its model and the worker would otherwise fall back to its own default.
 - **Gate-required workers** (plan stage G4, [ADR 0004](docs/adr/0004-gate-required-workers.md)):
   an admin can mark a worker registry entry with
   `POST /api/workers/{worker_id}/gate-required` (`{"gate_required": true|false}`, audited as

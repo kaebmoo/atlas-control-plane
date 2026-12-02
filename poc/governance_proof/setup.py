@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from contextlib import ExitStack
@@ -39,6 +40,7 @@ OPTIONAL = ("GP_ATLAS_RESTART_CMD", "GP_ATLAS_DB", "ATLAS_SECRET_KEY")
 PACKAGE_FILES = ("builder-build-report.json", ".thclaws/settings.json")
 TOOL_EVENTS = {"tool_use_start", "tool_use_result", "tool_use_denied"}
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+MOCK_MODEL = "mock/governance-proof"
 
 
 class PreflightError(Exception):
@@ -81,6 +83,7 @@ class Context:
         self._admin_username = ""
         self.worker_ids = {}
         self.package_dir = Path()
+        self.readonly_model = ""
         self.restart = None
         self.signed_export = None
         self.optional_inputs = []
@@ -88,6 +91,7 @@ class Context:
         self.private_values = set()
         self.prompts = []
         self.publisher_mock = None
+        self.readonly_mock = None
         self.wait_seconds = 8 if mode == "MOCK" else 180
 
     def secret(self) -> str:
@@ -212,11 +216,23 @@ class Context:
             raise PreflightError("The two worker registrations must use distinct daemon workspaces")
         if not all((self.package_dir / filename).is_file() for filename in PACKAGE_FILES):
             raise PreflightError("GP_READONLY_PACKAGE_DIR must contain the build report and thClaws settings")
+        try:
+            spec = json.loads((self.package_dir / "agentspec.json").read_text(encoding="utf-8"))
+            model = spec.get("model") if isinstance(spec, dict) else None
+            model_id = model.get("id") if isinstance(model, dict) else None
+            if (not isinstance(model, dict) or model.get("mode") != "pinned"
+                    or not isinstance(model_id, str) or not model_id.strip() or len(model_id) > 200
+                    or any(unicodedata.category(char) in {"Cc", "Zl", "Zp"} for char in model_id)):
+                raise ValueError
+        except (OSError, ValueError, UnicodeError):
+            raise PreflightError("GP_READONLY_PACKAGE_DIR must contain agentspec.json with a pinned model.id") from None
+        self.readonly_model = model_id
         return {
             "atlas_version": atlas_version,
             "admin_id": admin["id"],
             "workers": {role: {"id": worker_id, "version": versions[role]}
                         for role, worker_id in self.worker_ids.items()},
+            "readonly_model": self.readonly_model,
             "optional_inputs_present": self.optional_inputs,
         }
 
@@ -300,6 +316,8 @@ def start_mock() -> Context:
             workers[role] = {"name": ctx.prefix + role, "base_url": base, "token": worker.token}
             if role == "publisher":
                 ctx.publisher_mock = worker
+            else:
+                ctx.readonly_mock = worker
 
         runtime = open_atlas()
         admin = runtime.db.create_user(ctx.prefix + "admin", ctx.secret(), "admin")
@@ -321,6 +339,9 @@ def start_mock() -> Context:
             "declared_permissions": {"tier": "T0", "shell": "none", "network": [], "write_scope": []},
         }), encoding="utf-8")
         (ctx.package_dir / PACKAGE_FILES[1]).write_text(json.dumps({"allowedTools": ["Glob"]}), encoding="utf-8")
+        (ctx.package_dir / "agentspec.json").write_text(json.dumps({
+            "model": {"mode": "pinned", "id": MOCK_MODEL},
+        }), encoding="utf-8")
         ctx.restart = restart
         ctx.signed_export = export_hook(config.db_path, config.secret_key)
         return ctx

@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 from atlas.db import Database
 from poc.governance_proof import run
 from poc.governance_proof.mock_worker import MOCK_OUTPUT, VERSION
-from poc.governance_proof.setup import PACKAGE_FILES, PreflightError, export_hook, start_mock
+from poc.governance_proof.setup import MOCK_MODEL, PACKAGE_FILES, PreflightError, export_hook, start_mock
 
 EVIDENCE = run.EVIDENCE
 
@@ -301,6 +301,20 @@ def check_mock(before: dict[Path, str]) -> None:
         report = json.loads(data)
         assert md.splitlines()[0] == run.MOCK_LABEL
         assert next(iter(report)) == "mode" and report["mode"] == "MOCK"
+        assert report["readonly_model"] == MOCK_MODEL
+        assert ctx.readonly_mock.run_hits > 0
+        assert all(model == MOCK_MODEL for model in ctx.readonly_mock.run_models)
+        with patch.object(ctx, "prompt", return_value="fixture"):
+            assert "model" not in run.Proof(ctx, {}).worker_node("publisher", "fixture")
+            with patch.object(ctx, "readonly_model", ""):
+                for call in (lambda: run.Proof(ctx, {}).worker_node("readonly", "fixture"),
+                             lambda: run.worker_tools(run.Proof(ctx, {}))):
+                    try:
+                        call()
+                    except RuntimeError as exc:
+                        assert "read-only model not set" in str(exc)
+                    else:
+                        raise AssertionError("missing read-only model was accepted")
         assert ctx.secret_values and ctx.prompts
         for sensitive in [*ctx.secret_values, *ctx.prompts, ctx._admin_username, MOCK_OUTPUT]:
             assert sensitive not in md and sensitive not in data, "a report contains a protected value"
@@ -391,6 +405,35 @@ def check_live_preflight(live) -> None:
             else:
                 raise AssertionError(f"live preflight did not reject the fixture for {message}")
 
+    with TemporaryDirectory(prefix="gp-model-guard-") as tmp:
+        package = Path(tmp)
+        for filename in PACKAGE_FILES:
+            target = package / filename
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((live.package_dir / filename).read_bytes())
+        spec = package / "agentspec.json"
+        fixtures = (
+            None, "{", "[]", json.dumps({"model": "pinned"}),
+            json.dumps({"model": {"mode": "pinned"}}),
+            *(json.dumps({"model": {"mode": "pinned", "id": value}})
+              for value in ("", " ", "model\nname", "model\u2028", "m" * 201, 7, "model\u0000name")),
+            json.dumps({"model": {"mode": "policy", "id": MOCK_MODEL}}),
+        )
+        with patch.object(live, "package_dir", package):
+            for fixture in fixtures:
+                if fixture is None:
+                    spec.unlink(missing_ok=True)
+                else:
+                    spec.write_text(fixture, encoding="utf-8")
+                try:
+                    live.preflight()
+                except PreflightError as exc:
+                    assert "pinned model.id" in str(exc)
+                else:
+                    raise AssertionError(f"live preflight accepted invalid agentspec: {fixture!r}")
+            spec.write_text(json.dumps({"model": {"mode": "pinned", "id": "m" * 200}}), encoding="utf-8")
+            assert live.preflight()["readonly_model"] == "m" * 200
+
 
 def check_live(before: dict[Path, str]) -> None:
     with TemporaryDirectory(prefix="gp-live-report-check-") as tmp, closing(start_mock()) as mock:
@@ -432,6 +475,7 @@ def check_live(before: dict[Path, str]) -> None:
         assert md.name.endswith("-thclaws-0.0.0-mock.md")
         markdown, json_text = (path.read_text(encoding="utf-8") for path in (md, data))
         report = json.loads(json_text)
+        assert report["readonly_model"] == MOCK_MODEL
         expected = {scenario.gm: "incomplete" if scenario.gm == "GM-01" else "pass" for scenario in run.SCENARIOS}
         assert report["mode"] == "LIVE" and report["cleanup"]["status"] == "pass"
         assert {item["gm"]: item["status"] for item in report["scenarios"]} == expected

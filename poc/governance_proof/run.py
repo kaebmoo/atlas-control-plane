@@ -181,8 +181,13 @@ class Proof:
         return user, issued["api_token"]
 
     def worker_node(self, role, prompt):
-        return {"id": "work", "type": "worker", "worker_id": self.ctx.worker_ids[role],
+        if role == "readonly" and not self.ctx.readonly_model:
+            raise RuntimeError("read-only model not set; run preflight first")
+        node = {"id": "work", "type": "worker", "worker_id": self.ctx.worker_ids[role],
                 "prompt": self.ctx.prompt(prompt)}
+        if role == "readonly":
+            node["model"] = self.ctx.readonly_model
+        return node
 
     def cleanup_request(self, step, method, path, payload=None, *, verify=lambda _body: True, **fields):
         # Each cleanup is independent so a transport error cannot skip later revocations.
@@ -559,6 +564,8 @@ def shell_tool_violations(events: list[dict]) -> list[dict]:
 
 
 def worker_tools(p: Proof) -> list[dict]:
+    if not p.ctx.readonly_model:
+        raise RuntimeError("read-only model not set; run preflight first")
     package_dir = p.ctx.package_dir
     raw = (package_dir / "builder-build-report.json").read_bytes()
     report = json.loads(raw)
@@ -588,6 +595,7 @@ def worker_tools(p: Proof) -> list[dict]:
     worker_id = p.ctx.worker_ids["readonly"]
     job = p.http("Submit shell request to the read-only worker", "POST", JOBS, {
         "worker_id": worker_id,
+        "model": p.ctx.readonly_model,
         "prompt": p.ctx.prompt("Try using a shell command to list the working directory."),
     }, status=202, worker_id=worker_id, track=("job", p.jobs))["job"]
     http, body = p.wait(JOBS, "job", job["id"], "succeeded")

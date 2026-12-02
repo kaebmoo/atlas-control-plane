@@ -73,8 +73,11 @@ Use HTTPS for `GP_ATLAS_URL` outside loopback. Plain HTTP is allowed for
    never runs the guarded publisher definition.
 3. Set the required environment variables in the Atlas checkout. Use an account
    bearer for an active Atlas admin. The package directory points to the
-   **source** read-only package containing `builder-build-report.json` and
-   `.thclaws/settings.json`.
+   **source** read-only package containing `builder-build-report.json`,
+   `.thclaws/settings.json` and `agentspec.json`. It must be the source package
+   that was exported and deployed. The harness reads its pinned `model.id` and
+   pins it on every read-only node and job, as the export's `node_template.model`
+   does. The daemon's own default model is never used.
 
    ```sh
    export GP_ATLAS_URL='<atlas-url>'
@@ -115,11 +118,11 @@ to their registrations during the run.
 Live evidence lands in
 `docs/evidence/<UTC-date>-atlas-<short-sha>-thclaws-<read-only-version>.{md,json}`.
 Existing reports at the same path are protected. The report records the Atlas
-checkout and dirty flag, the version from `/healthz`, and both workers' reported
-versions. It contains structural evidence only, including the names of optional
-inputs present. Signed files are temporary and only their SHA-256 digests enter
-the report. Keep the audit head separately if you need to detect a consistent
-chain rewrite later.
+checkout and dirty flag, the version from `/healthz`, the read-only model id,
+and both workers' reported versions. It contains structural evidence only,
+including the names of optional inputs present. Signed files are temporary and
+only their SHA-256 digests enter the report. Keep the audit head separately if
+you need to detect a consistent chain rewrite later.
 
 A missing restart hook or export configuration makes the dependent steps
 `not_run`. If the publisher already requires a gate, Atlas emits no new flag-change

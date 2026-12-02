@@ -21,6 +21,7 @@ class MockWorker(ThreadingHTTPServer):
         self.role = role
         self.token = token
         self.run_hits = 0
+        self.run_models = []
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -60,9 +61,14 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(404, b"{}")
             return
         self.server.run_hits += 1
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = None
+        self.server.run_models.append(body.get("model") if isinstance(body, dict) else None)
         if not self.authorized():
             return
-        self.rfile.read(int(self.headers.get("Content-Length", "0")))
         if self.server.role == "publisher":
             self.respond(500, b"{}")
             return
