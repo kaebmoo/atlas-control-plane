@@ -196,11 +196,13 @@ def check_lifecycle():
             if path == "/api/users" and payload["username"] == "demo-auditor" and boundary in ("users", "shutdown_error", "cleanup_error"):
                 stop.set()
             if path.endswith("/poll"):
+                # Ids are percent-encoded as one path segment, so they cannot add path components.
+                assert path == "/api/workers/w%2F..%2Fx/poll", path
                 if boundary == "worker":
                     stop.set()
                 return {"worker": {"status": "online"}}
             if path == "/api/workers":
-                return {"worker": {"id": "worker"}}
+                return {"worker": {"id": "w/../x"}}
             if path == "/api/packs/import" and boundary == "packs":
                 stop.set()
             if path == "/api/workflows":

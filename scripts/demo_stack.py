@@ -14,6 +14,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
 sys.dont_write_bytecode = True
@@ -30,7 +31,7 @@ from atlas.config import Config
 
 class MockHandler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
-        pass
+        pass  # quiet: the demo prints its own banner, not per-request logs
 
     def respond(self, status, body, content_type="application/json"):
         self.send_response(status)
@@ -168,6 +169,11 @@ def api(base, method, path, payload=None, token=None):
         raise RuntimeError(f"{method} {path} failed (HTTP {exc.code})") from exc
 
 
+def segment(value):
+    """Encode one URL path segment so an id can never add path components."""
+    return quote(str(value), safe="")
+
+
 def login(base, username, password):
     return api(base, "POST", "/api/auth/login", {"username": username, "password": password})["token"]
 
@@ -235,7 +241,7 @@ def main():
         check_stop()
         registered = api(base, "POST", "/api/workers", {"name": "demo-mock", "base_url": worker_url,
                          "token": worker.token, "tags": roles}, admin)["worker"]
-        polled = api(base, "POST", f"/api/workers/{registered['id']}/poll", {}, admin)["worker"]
+        polled = api(base, "POST", f"/api/workers/{segment(registered['id'])}/poll", {}, admin)["worker"]
         if polled["status"] != "online":
             raise RuntimeError("Mock worker did not come online")
         check_stop()
@@ -251,7 +257,7 @@ def main():
                   "input": complaint["sample_input"], "execution_mode": "production"}, operator)["run"]
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and not stop.is_set():
-            detail = api(base, "GET", f"/api/workflow-runs/{run['id']}", token=operator)
+            detail = api(base, "GET", f"/api/workflow-runs/{segment(run['id'])}", token=operator)
             pending = [item for item in detail["approvals"] if item["state"] == "pending"]
             if detail["run"]["state"] == "waiting_for_human" and len(pending) == 1:
                 break
