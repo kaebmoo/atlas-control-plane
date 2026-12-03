@@ -14,7 +14,8 @@ conditions. Accepted ADRs bind G1 and G4.
 >   owner has set the ADR to `Status: Accepted`.
 > - `B1` has no ADR gate. Land it before G1 on its own branch.
 > - The live half of `E2` spends real model money and needs the operator's machine.
-> - `G3` and `U5` are parked at the bottom; do not run them without the stated go-ahead.
+> - `G3` is parked at the bottom; do not run it without the stated go-ahead. `U5` was cut by the
+>   owner on 2026-12-02; its block below is kept for the record only.
 
 ---
 
@@ -718,7 +719,7 @@ stdlib-only; flow-designer adds the sign-in entry point as transport only. Updat
 threat model before the code review.
 ```
 
-### U5 — Minimal ad-hoc test job in flow-designer [needs the owner's scope decision AND G4]
+### U5 — Minimal ad-hoc test job in flow-designer [CUT by the owner 2026-12-02 — do not run]
 
 ```text
 Apply the Shared Preamble. Work in flow-designer. Only after the owner has confirmed

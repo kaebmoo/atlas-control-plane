@@ -170,7 +170,7 @@
 - [Governance Proof Plan](plans/governance-proof-plan.md) — ทำให้ข้ออ้างด้านการกำกับ
   "พิสูจน์ได้": guarantee matrix + หลักฐาน (E1/E2), audit log แบบ tamper-evident (G2),
   ผู้อนุมัติประจำ gate (G1) และ gate-required workers (G4) หลัง ADR, รวม GUI ไว้ที่
-  flow-designer (U0–U3); G3 (SSO) และ U5 รอการตัดสินใจ; DoD + check ต่อ stage
+  flow-designer (U0–U3); G3 (SSO) พักไว้, U5 ถูกตัดออกแล้ว (2026-12-02); DoD + check ต่อ stage
 
 ## Prompt files
 
@@ -195,7 +195,7 @@
 - [Governance Proof — Spin Prompts](prompts/governance-proof-spin-prompts.md) —
   kickoff prompts + Shared Preamble + prompt ต่อ stage สำหรับ S0→E1→S1→G2→ADR→G1→G4→E2→
   U0→U1→U2→U3→W (สอง repo: Atlas + flow-designer); G1/G4 ต้องรอ ADR `Accepted`,
-  G3/U5 ต้องให้คนยืนยันก่อนรัน
+  G3 ต้องให้คนยืนยันก่อนรัน; U5 ถูกตัดออกแล้ว (2026-12-02)
 
 ## บทความ
 
