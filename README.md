@@ -249,6 +249,10 @@ worker. It imports the bundled packs, creates demo users (`demo-admin`,
   are never written to disk.
 - Ctrl+C waits briefly for in-flight work, then removes the temporary data. A
   second Ctrl+C force-quits and leaves the temporary directory behind.
+- The parked run's gate shows separation of duties: it is restricted to the
+  `approver` role and excludes the requester. `demo-operator` started the run and
+  cannot approve it; sign in as `demo-approver` to decide. The stack sets this on
+  its own copy of the workflow, and the bundled pack is unchanged.
 - Only "Citizen complaint handling" runs end to end against the mock worker.
   "Document Brief" collects files and needs a real thClaws worker.
 

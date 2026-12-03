@@ -42,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   New gate check: `scripts/check_demo_stack.py`. The flow-designer runbook that points the
   GUI at the stack follows in that repository. Stage U5 (an ad-hoc test job in
   flow-designer) was cut by the owner on 2026-12-02.
+- **Demo stack follow-ups** (flow-designer requests after U3): the parked "Citizen complaint
+  handling" run's gate now declares G1 `approvers` (`roles: ["approver"]`,
+  `exclude_requester: true`). `demo-operator`, who started the run, gets
+  `403 approval_not_eligible`, and `demo-approver` decides; the banner says so. The stack
+  patches its own stored copy of the workflow, and the bundled pack is unchanged.
+  `scripts/check_demo_stack.py` now also runs outside a git checkout, for example from a
+  `git archive` export: its repository snapshot falls back to the file system (path, size,
+  `mtime_ns`, with the same volatile caches filtered).
 - **G1 + G4 in flow-designer** (plan stage U2, in the flow-designer repository): the gate
   inspector edits gate `approvers`; Fleet shows the `gate_required` flag and lets an admin set
   it; gate-required refusals (`403 worker_gate_required`, `400 workflow_worker_gate_required`)
