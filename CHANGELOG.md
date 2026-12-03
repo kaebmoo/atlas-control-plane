@@ -31,6 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **One-command demo stack** (plan stage U3, Atlas half): `python3 scripts/demo_stack.py`
+  starts the real Atlas on a temporary database and a loopback port, with a scripted mock
+  worker. It imports the bundled packs, creates demo users for each role and leaves one
+  "Citizen complaint handling" run parked at its human gate. It prints the URL and the
+  generated passwords. Authentication stays on, and `ATLAS_*` variables and `.env` are
+  ignored. Ctrl+C waits for in-flight requests and work, then removes the temporary data.
+  New gate check: `scripts/check_demo_stack.py`. The flow-designer runbook that points the
+  GUI at the stack follows in that repository. Stage U5 (an ad-hoc test job in
+  flow-designer) was cut by the owner on 2026-12-02.
 - **G1 + G4 in flow-designer** (plan stage U2, in the flow-designer repository): the gate
   inspector edits gate `approvers`; Fleet shows the `gate_required` flag and lets an admin set
   it; gate-required refusals (`403 worker_gate_required`, `400 workflow_worker_gate_required`)

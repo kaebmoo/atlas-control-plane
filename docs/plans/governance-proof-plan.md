@@ -7,7 +7,7 @@
 >
 > ลำดับงาน: **S0 → E1 → S1 → G2 → (ADR) → B1 → G1 → G4 → E2 → U0 → U1 → U2 → U3 → W**
 > G3 (SSO) พักไว้ตามการตัดสินใจของเจ้าของระบบและใช้บัญชี Atlas ต่อไป ส่วน U5
-> (สั่งงานเฉพาะกิจ) รอการตัดสินใจจากคน งานสาย L (pilot,
+> (สั่งงานเฉพาะกิจ) เจ้าของระบบตัดออกแล้วเมื่อ 2026-12-02 งานสาย L (pilot,
 > เรื่องที่ต้องยืนยันกับภายนอก, การออก release) เป็นงานของเจ้าของระบบ เดินคู่ขนานได้ทันที
 >
 > หลักการ: ทุกขั้นมี Definition of Done + check ที่รันได้หนึ่งตัว + mutation test เหมือนแผนก่อนหน้า
@@ -110,9 +110,10 @@ handoff with exact-set/size/SHA-256 acknowledgment · approval SLA reminders and
 
 ### Tier B — build to the boundary + readiness (blocked by a human or an external party)
 `E2` live evidence run (needs the operator's machine, real thClaws workers and a model
-key) · `G3` SSO/OIDC (parked, local Atlas users for now) · `U5` minimal ad-hoc
-test job in flow-designer (needs an explicit product-scope decision; flow-designer
-`PRODUCT.md` lists ad-hoc job composition as deliberately out of scope).
+key) · `G3` SSO/OIDC (parked, local Atlas users for now).
+
+Cut: `U5` minimal ad-hoc test job in flow-designer (**cut by the owner on
+2026-12-02**: flow-designer `PRODUCT.md` keeps ad-hoc job composition out of scope).
 
 ### Tier C — owner-led, no agent code
 `L1` internal pilot charter · `L2` external confirmations · `L3` release decisions.
@@ -144,9 +145,10 @@ U1   approver inbox (mobile-first)                                    flow-desig
 U2   adopt G1 + G4 in the editor, Fleet and Users pages               flow-designer   (needs G1, G4)
 U3   one-command demo stack                                           atlas + flow-designer runbook
 W    wrap: ledger, changelog, v0.3.0 release notes draft, final report
-— parked or waits for a decision —
+— parked —
 G3   SSO/OIDC                                                         atlas + flow-designer (owner parked; needs accepted ADR 0005 + IdP facts)
-U5   minimal ad-hoc test job                                          flow-designer (needs scope decision + G4)
+— cut —
+U5   minimal ad-hoc test job                                          flow-designer (cut by the owner 2026-12-02)
 — owner-led, in parallel from day one —
 L1   pilot charter      L2   external confirmations      L3   release decisions
 ```
@@ -175,10 +177,10 @@ Tick the box (☐ → ✅) only when the DoD holds **and** the full gate is gree
 | ✅ **U0** | flow-designer `docs/ATLAS_CONTROL_WEB_RETIREMENT.md`: capability-by-capability comparison of the retired console against flow-designer, with a disposition for every difference (see §9), plus the retirement facts. `PRODUCT.md` and `docs/README.md` point to it. Docs only. | — (docs only) |
 | ✅ **U1** | flow-designer route `/approvals`: pending approvals across runs, newest first, usable on a 380 px viewport; each item shows gate label and reason, run, age and reminder level, and links to what is under review; approve / reject / choose with confirmation; explicit loading, empty, error and forbidden states. Reuse `listApprovalsFn`/`decideApprovalFn`. Add `approver` to `ATLAS_ROLES` and role labels so login and `/api/me` accept this role. Approver decisions are API-only until U1. With G1, list `eligible=me` and show `decided_by`, `decided_by_username` and `decided_via` on decisions. On run detail, show the trigger and its creator on trigger-started runs and show “No eligible approver” for pending unstaffed gates using the `approval_unstaffed` event. Flow-designer is the only UI that can send an admin override with explicit `override: true` and a mandatory `reason`. Show distinct states for `403 approval_not_eligible` and `400 invalid_override_reason`. See [ADR 0003](../adr/0003-human-gate-approvers.md). A user with only `read` + `approvals.decide` gets a usable navigation. | Unit and contract tests cover approver login and `/api/me` and the decision method. One Playwright spec at a mobile viewport. |
 | ✅ **U2** | flow-designer adopts G1 + G4: gate inspector edits `approvers` (replacing the current "no approver" notice); Users page offers the `approver` role; Fleet shows and (admin only) sets `gate_required`; Atlas validation errors for unguarded nodes surface in the editor. Map `403 worker_gate_required` and `400 workflow_worker_gate_required` to their own states: today `src/lib/atlas-api.server.ts` turns every 403 into `forbidden`, which pack import and AI draft present as a role problem. `docs/BACKEND_INTEGRATION.md` and `docs/ATLAS_LIMITATIONS.md` updated (approver part of the P2 item resolved; the deadline part stays open). Contract tests requalified against the new Atlas SHA. | unit + contract + e2e for each surface |
-| ☐ **U3** | `scripts/demo_stack.py` in Atlas: one command starts Atlas on a temporary DB with a scripted mock worker, imports the bundled packs, and leaves one run parked at a human gate — real Atlas, no fabricated client-side data. flow-designer `docs/runbooks/demo-stack.md` shows how to point the GUI at it. | `scripts/check_demo_stack.py`: boots, seeds, `/healthz` ok, one run in `waiting_for_human`, clean shutdown |
+| ◐ **U3** *(Atlas half done 2026-12-03; flow-designer runbook pending)* | `scripts/demo_stack.py` in Atlas: one command starts Atlas on a temporary DB with a scripted mock worker, imports the bundled packs, and leaves one run parked at a human gate — real Atlas, no fabricated client-side data. flow-designer `docs/runbooks/demo-stack.md` shows how to point the GUI at it. | `scripts/check_demo_stack.py`: boots, seeds, `/healthz` ok, one run in `waiting_for_human`, clean shutdown |
 | ☐ **W** | `PROGRESS.md` ledger and `CHANGELOG.md` Unreleased reflect every stage; `docs/RELEASE_NOTES_v0.3.0.md` + `-th.md` drafted (tagging and release are L3); full gate + lint green from a clean tree; final report of done vs readiness-with-reason and the open decision register. | `scripts/gate.sh` + `scripts/lint.sh` |
 | ☐ **G3** *(parked)* | Keep local Atlas users. Resume only with owner go-ahead, accepted ADR 0005 and confirmed IdP facts. Implement the Atlas side with a hermetic mock-IdP check before the flow-designer sign-in entry point. | `scripts/check_sso.py` |
-| ☐ **U5** *(waits)* | After an explicit scope decision and G4: a minimal "send a test job" action for `jobs.run` holders with a routing preview and the existing live job view; flow-designer `PRODUCT.md` scope line updated in the same change. | unit + contract + e2e |
+| ✂️ **U5** *(cut 2026-12-02)* | **Cut by the owner on 2026-12-02** (recorded in flow-designer `98d40e2`); ad-hoc job composition stays out of scope in flow-designer `PRODUCT.md`. Scope it would have had: after an explicit scope decision and G4, a minimal "send a test job" action for `jobs.run` holders with a routing preview and the existing live job view; flow-designer `PRODUCT.md` scope line updated in the same change. | unit + contract + e2e |
 
 > Every row also carries its docs deliverable (see §7). "Done" is never code-only.
 
@@ -362,7 +364,7 @@ Owner decisions below record scope. ADR acceptance remains a separate gate.
 |---|---|---|---|
 | Gate expiry or automatic decision on timeout | GM-19 | not built; reminders only | owner |
 | Off-box anchoring of the audit head (cadence, who records it) | G2 follow-up | head + signed export now; Fleet anchor later | owner / NT security |
-| Ad-hoc job composition in the GUI | U5 | not built | owner (flow-designer `PRODUCT.md`) |
+| Ad-hoc job composition in the GUI | U5 | cut: not built and stays out of scope (flow-designer `PRODUCT.md`; recorded in flow-designer `98d40e2`) | decided by owner 2026-12-02 |
 | Tool list / permissions in the worker capability snapshot; remote per-tool approval | GM-15, GM-16 | unavailable; G4 is the mitigation | thClaws upstream (#179 and a new request) |
 | CDR schema · provisioning target · BYOK save-key endpoint · HA | carried over from `ga-completion-plan.md` §7 | unchanged | NT billing / NT infra / thClaws |
 | Pilot scope, owner, success measures, data boundary | L1 | internal charter kept outside this repository | owner |
@@ -391,7 +393,7 @@ that console had (to be confirmed row by row in U0):
 
 | Capability | Disposition | Stage |
 |---|---|---|
-| "Command" — ad-hoc job composer with routing preview | Not ported by default; flow-designer lists it as out of scope and it is an ungated path until G4. Revisit as a minimal test-job action. | U5 (waits) |
+| "Command" — ad-hoc job composer with routing preview | Not ported by default; flow-designer lists it as out of scope and it is an ungated path until G4. U5 (a minimal test-job action) was cut by the owner on 2026-12-02. | U5 (cut) |
 | Client-side demo mode with fabricated data | Not ported. Replaced by a demo stack that runs the real product against a mock worker. | U3 |
 | Worker `sync_mode` control | Not ported by default. Since the T9b file-handoff work `sync_mode` only feeds the advisory busy probe; the API remains. | — |
 | Static single-page deployment without a Node server | Not carried over. The embedded ops console remains the no-build fallback. | — |

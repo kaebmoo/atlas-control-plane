@@ -232,6 +232,29 @@ For production, use `./scripts/run-prod.sh` (requires `ATLAS_SECRET_KEY`, keeps 
 auth bypass off, enables request logging) behind a TLS reverse proxy — see
 [docs/ops/deployment.md](docs/ops/deployment.md).
 
+### One-command demo stack
+
+```sh
+python3 scripts/demo_stack.py            # default port 8787; --port 0 picks a free port
+```
+
+One command starts the real Atlas on a temporary database with a scripted mock
+worker. It imports the bundled packs, creates demo users (`demo-admin`,
+`demo-operator`, `demo-approver`, `demo-viewer`, `demo-auditor`) and leaves one
+"Citizen complaint handling" run parked at its human gate.
+
+- It binds to loopback only. Authentication stays on, and `ATLAS_*` environment
+  variables and `.env` are ignored.
+- Passwords are generated per run and printed to the terminal at startup. They
+  are never written to disk.
+- Ctrl+C waits briefly for in-flight work, then removes the temporary data. A
+  second Ctrl+C force-quits and leaves the temporary directory behind.
+- Only "Citizen complaint handling" runs end to end against the mock worker.
+  "Document Brief" collects files and needs a real thClaws worker.
+
+Use it for demos and GUI work, such as pointing flow-designer at it. It is not for
+production.
+
 ## Start thClaws Workers
 
 On each machine, start thClaws with a token and a unique port.
