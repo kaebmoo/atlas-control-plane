@@ -11,6 +11,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,11 +24,29 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parent.parent
 OPENER = build_opener(ProxyHandler({}))
+GATE_APPROVERS = {"roles": ["approver"], "exclude_requester": True}
+SOD_LINE = "Separation of duties: demo-operator started this run and cannot approve it; sign in as demo-approver to decide.\n"
 
 
-def snapshot():
-    status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--ignored"], cwd=ROOT)
-    return filter_snapshot(status)
+def snapshot(root=ROOT):
+    # Use git only at the top of root's own work tree; an export (even one nested in another checkout) is walked.
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, capture_output=True, text=True)
+        own_tree = top.returncode == 0 and Path(top.stdout.strip()).resolve() == Path(root).resolve()
+    except FileNotFoundError:
+        own_tree = False
+    if own_tree:
+        status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--ignored"], cwd=root)
+        return filter_snapshot(status)
+    lines = []
+    for directory, dirs, files in os.walk(root):
+        for name in dirs + files:
+            path = os.path.join(directory, name)
+            st = os.lstat(path)
+            if not stat.S_ISDIR(st.st_mode):
+                relpath = os.fsencode(Path(path).relative_to(root).as_posix())
+                lines.append(b"%d %d %s" % (st.st_size, st.st_mtime_ns, relpath))
+    return filter_snapshot(b"\n".join(sorted(lines)))
 
 
 def filter_snapshot(status):
@@ -75,6 +94,36 @@ def check_lifecycle():
     paths = [b"data/real.sqlite", b"data/real.sqlite-wal", b"data/real.sqlite-shm", b"data/real.sqlite-journal",
              b"x/.mypy_cache/item", b"x/.ruff_cache/item", b"x/__pycache__/item", b"x/.DS_Store", b"other"]
     assert filter_snapshot(b"\n".join(b"!! " + path for path in paths)) == b"!! data/real.sqlite\n!! other"
+
+    def walked(snap):
+        rows = [line.split(b" ", 2) for line in snap.splitlines()]
+        assert all(len(row) == 3 and row[0].isdigit() and row[1].isdigit() for row in rows), snap
+        return {row[2]: int(row[0]) for row in rows}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        (tmp / "scripts").mkdir()
+        (tmp / "README.md").write_text("demo\n")
+        (tmp / "scripts/x.py").write_text("pass\n")
+        before = snapshot(tmp)
+        assert walked(before) == {b"README.md": 5, b"scripts/x.py": 5}
+        (tmp / "data").mkdir()
+        (tmp / "data/atlas.sqlite").write_bytes(b"db")
+        assert snapshot(tmp) != before
+        (tmp / "data/atlas.sqlite").unlink()
+        for name in ("data/atlas.sqlite-wal", "x/__pycache__/m.pyc", ".mypy_cache/a", ".DS_Store"):
+            (tmp / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / name).write_bytes(b"volatile")
+        assert snapshot(tmp) == before
+        os.utime(tmp / "README.md", ns=(1, 1))  # same size, new mtime: an in-place rewrite is caught
+        assert snapshot(tmp) != before
+        with open(tmp / "README.md", "ab") as handle:
+            handle.write(b"more")
+        assert snapshot(tmp) != before
+    with tempfile.TemporaryDirectory() as parent:
+        subprocess.run(["git", "init", "-q"], cwd=parent, check=True, capture_output=True)
+        (Path(parent) / "export").mkdir()
+        (Path(parent) / "export/README.md").write_text("demo\n")
+        assert walked(snapshot(Path(parent) / "export")) == {b"README.md": 5}
 
     class BoundServer:
         server_address = ("192.0.2.1", 2345)
@@ -155,6 +204,10 @@ def check_lifecycle():
         raise AssertionError("handler exception was swallowed")
     assert tracked.in_flight == count() == 0
 
+    def complaint_workflow():
+        return next(pack for pack in (json.loads(path.read_text(encoding="utf-8")) for path in (ROOT / "atlas/packs").glob("*.json"))
+                    if pack["name"] == "gov_complaint")["workflows"][0]
+
     # Stop at each startup boundary and check the actual lifecycle and teardown order.
     for boundary in ("users", "worker", "packs", "run", "shutdown_error", "cleanup_error"):
         events = []
@@ -191,8 +244,13 @@ def check_lifecycle():
             if boundary == "run" and username == "demo-operator":
                 stop.set()
             return "token"
+        puts = []
+        listed = []
         def fake_api(base, method, path, payload=None, token=None):
             events.append(path)
+            if method == "PUT":
+                puts.append((path, payload))
+                return {}
             if path == "/api/users" and payload["username"] == "demo-auditor" and boundary in ("users", "shutdown_error", "cleanup_error"):
                 stop.set()
             if path.endswith("/poll"):
@@ -206,9 +264,9 @@ def check_lifecycle():
             if path == "/api/packs/import" and boundary == "packs":
                 stop.set()
             if path == "/api/workflows":
-                pack = next(json.loads(path.read_text()) for path in (ROOT / "atlas/packs").glob("*.json")
-                            if json.loads(path.read_text())["name"] == "gov_complaint")
-                return {"workflows": [{"name": pack["workflows"][0]["name"], "id": "workflow"}]}
+                assert method == "GET"
+                listed.append(complaint_workflow())
+                return {"workflows": [{"name": listed[-1]["name"], "id": "workflow", "graph": listed[-1]["graph"]}]}
             return {}
         servers = iter(("worker", "atlas"))
         created = []
@@ -286,6 +344,21 @@ def check_lifecycle():
             assert "/api/packs/import" not in events
         if boundary == "packs":
             assert "/api/workflows" not in events
+        if boundary == "run":
+            # One PUT of the stored copy, after the listing and before the run; only the gate gains approvers.
+            assert [path for path, _ in puts] == ["/api/workflows/workflow"]
+            assert events.index("/api/workflows") < events.index("/api/workflows/workflow")
+            assert list(puts[0][1]) == ["graph"]
+            graph = puts[0][1]["graph"]
+            pristine = complaint_workflow()["graph"]
+            assert listed[0]["graph"] == pristine and not any("approvers" in node for node in pristine["nodes"])
+            gates = [node for node in graph["nodes"] if node["type"] == "human_gate"]
+            assert [node["id"] for node in gates] == ["review"]
+            approvers = gates[0].pop("approvers")
+            assert approvers == GATE_APPROVERS and approvers["exclude_requester"] is True
+            assert graph == pristine
+        else:
+            assert not puts
 
 
 def main():
@@ -363,6 +436,19 @@ def main():
             job = request(base, f"/api/jobs/{nodes[0]['job_id']}", token=admin)["job"]
             assert job["state"] == "succeeded" and "Mock output:" in job["assistant_text"]
         assert Path(ready["data_dir"]).is_dir()
+        # The demo restricts its stored gate: the requester is refused and the approval stays pending.
+        assert SOD_LINE in captured
+        stored = request(base, f"/api/workflows/{detail['run']['workflow_definition_id']}", token=admin)["workflow"]
+        assert [node.get("approvers") for node in stored["graph"]["nodes"] if node["id"] == "review"] == [GATE_APPROVERS]
+        try:
+            request(base, f"/api/approvals/{ready['approval_id']}/choose", {"choice": "approve"},
+                    tokens["demo-operator"], expected_status=202)
+            raise AssertionError("Requester decided their own run's gate")
+        except HTTPError as exc:
+            assert exc.code == 403 and json.load(exc) == {"error": "approval_not_eligible"}
+        detail = request(base, f"/api/workflow-runs/{ready['run_id']}", token=admin)
+        assert detail["run"]["state"] == "waiting_for_human"
+        assert [item["state"] for item in detail["approvals"] if item["id"] == ready["approval_id"]] == ["pending"]
         # The bundled gate declares choices, so a decision goes through /choose (plain /approve is 400).
         request(base, f"/api/approvals/{ready['approval_id']}/choose", {"choice": "approve"},
                 tokens["demo-approver"], expected_status=202)

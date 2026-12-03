@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run a temporary Atlas demo against a scripted local worker."""
 import argparse
+import copy
 import errno
 import hmac
 import json
@@ -27,6 +28,8 @@ sys.path.insert(0, str(ROOT))
 
 from atlas.app import AtlasHttpServer, AtlasRuntime
 from atlas.config import Config
+
+GATE_APPROVERS = {"roles": ["approver"], "exclude_requester": True}
 
 
 class MockHandler(BaseHTTPRequestHandler):
@@ -251,6 +254,14 @@ def main():
         complaint = next(pack for pack in packs if pack["name"] == "gov_complaint")
         workflows = api(base, "GET", "/api/workflows", token=admin)["workflows"]
         workflow = next(item for item in workflows if item["name"] == complaint["workflows"][0]["name"])
+        # Restrict the stored copy's gate (not the bundled pack) so the requester cannot approve it.
+        graph = copy.deepcopy(workflow["graph"])
+        gates = [node for node in graph["nodes"] if node.get("type") == "human_gate"]
+        if not gates:
+            raise RuntimeError("Demo workflow has no human gate")
+        for node in gates:
+            node["approvers"] = copy.deepcopy(GATE_APPROVERS)
+        api(base, "PUT", f"/api/workflows/{segment(workflow['id'])}", {"graph": graph}, admin)
         operator = login(base, "demo-operator", users["demo-operator"]["password"])
         check_stop()
         run = api(base, "POST", "/api/workflow-runs", {"workflow_definition_id": workflow["id"],
@@ -274,6 +285,7 @@ def main():
         for username, details in users.items():
             print(f"{username:<17} {details['role']:<10} {details['password']}")
         print(f"\nParked run: {run['id']}\nApproval: {pending[0]['id']}")
+        print("Separation of duties: demo-operator started this run and cannot approve it; sign in as demo-approver to decide.")
         print('Only "Citizen complaint handling" runs end to end against the scripted mock worker; Document Brief needs a real thClaws worker.')
         print("Scripted mock worker; all data is temporary.\nPress Ctrl+C to stop")
         print("DEMO_STACK_READY " + json.dumps(ready), flush=True)
