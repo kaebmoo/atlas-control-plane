@@ -1,7 +1,5 @@
 # v0.3.0 — Provable Governance: Gate Approvers, Tamper-Evident Audit & Live Evidence
 
-> **ฉบับร่าง** — ยังไม่ได้ติด tag หรือออก release การติด tag และออก release เป็นการตัดสินใจของเจ้าของระบบ
-
 [English](RELEASE_NOTES_v0.3.0.md) · **ภาษาไทย**
 
 Atlas เป็น HTTP control plane แบบ standalone (ใช้ Python standard library เท่านั้น) ที่ทำหน้าที่
@@ -148,8 +146,11 @@ release นี้เป็นตัวแรกนับจาก `v0.2.0` (2026
   ชั่วคราวและ port แบบ loopback พร้อม mock worker ที่ตอบตามสคริปต์ จากนั้น import pack ที่มากับระบบ
   สร้างผู้ใช้ demo ให้ทุก role และทิ้ง run "Citizen complaint handling" หนึ่งตัวไว้ที่ human gate แล้ว
   พิมพ์ URL และรหัสผ่านที่สร้างขึ้น authentication ยังเปิดอยู่ ตัวแปร `ATLAS_*` และ `.env` ไม่มีผล
-  และ Ctrl+C จะรอ request และงานที่ค้างอยู่ก่อนลบข้อมูลชั่วคราว มี check ใหม่คือ
-  `scripts/check_demo_stack.py` ส่วน runbook ของ flow-designer `docs/runbooks/demo-stack.md` บอกวิธี
+  และ Ctrl+C จะรอ request และงานที่ค้างอยู่ก่อนลบข้อมูลชั่วคราว gate ของ run ที่จอดรออยู่ได้ `approvers`
+  `{"roles": ["approver"], "exclude_requester": true}` ในสำเนา workflow ของ stack เอง (pack ที่มากับระบบ
+  ไม่ถูกแก้) `demo-operator` ซึ่งเป็นคนเริ่ม run จึงได้ `403 approval_not_eligible` และ `demo-approver`
+  เป็นคนตัดสิน มี check ใหม่คือ `scripts/check_demo_stack.py` ซึ่งรันจาก export ด้วย `git archive` ได้ด้วย
+  ส่วน runbook ของ flow-designer `docs/runbooks/demo-stack.md` บอกวิธี
   ชี้ GUI มาที่ stack นี้
 - **กล่อง approval ของผู้อนุมัติ (U1, flow-designer)** — หน้า `/approvals` (`eligible=me`), receipt
   ของการตัดสินบนหน้ารายละเอียด run, ข้อความ "No eligible approver" สำหรับ gate ที่ไม่มีผู้อนุมัติ และ
@@ -270,12 +271,13 @@ U0, U1 และ U2 อยู่ใน repository ของ flow-designer แล
   (GM-20), SSO ขององค์กร (GM-21) และข้ออ้างแบบไม่มีเงื่อนไขเรื่อง signing, model key และรายการ tool
   (GM-09, GM-14, GM-15; มีแถวที่แคบกว่าซึ่งบังคับใช้แล้ว) ดู [guarantee matrix](specs/guarantee-matrix.md)
 - **ยกมาจากรุ่นก่อน** — CDR schema, provisioning target, endpoint save-key ของ BYOK และ HA ยังรอการ
-  ยืนยันจากภายนอก และ gate ของ demo ยังไม่ได้ตั้ง `approvers` พร้อม `exclude_requester`
+  ยืนยันจากภายนอก
 
 ## การตรวจสอบ (Verification)
 
 gate ของ release คือ `./scripts/gate.sh` (hermetic, offline) คู่กับ `./scripts/lint.sh` (ruff, bandit
 และ mypy ที่ pin เวอร์ชันไว้) ทั้งสองผ่านสีเขียวจาก tree ที่สะอาดตอนปิดงาน (wrap) เมื่อ 2026-12-03
+และอีกครั้งที่ commit ของ release เมื่อ 2026-12-04
 hermetic check ใหม่ใน release นี้: `check_guarantees.py`, `check_audit_chain.py`,
 `check_gate_approvers.py`, `check_gate_required.py`, `check_governance_proof.py` และ
 `check_demo_stack.py` ซึ่งผ่าน mutation test ทุกตัว รวมทั้ง `check_workflow_status.py` และ
