@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Governance proof evidence at v0.3.0**: the live run repeated against the tagged release
+  (`docs/evidence/2026-12-04-atlas-af5cce5-thclaws-0.146.0.{md,json}`): 14/14 pass, single-machine
+  loopback as before.
+
 ## [0.3.0] - 2026-12-04
 
 [Release notes](docs/RELEASE_NOTES_v0.3.0.md)
