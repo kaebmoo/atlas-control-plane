@@ -1,7 +1,5 @@
 # v0.3.0 — Provable Governance: Gate Approvers, Tamper-Evident Audit & Live Evidence
 
-> **Draft** — not tagged or released. Tagging and release are the owner's decision.
-
 **English** · [ภาษาไทย](RELEASE_NOTES_v0.3.0-th.md)
 
 Atlas is a standalone HTTP control plane (Python standard library only) that coordinates many
@@ -150,8 +148,12 @@ upgrade notes first.
   creates a demo user for each role and leaves one "Citizen complaint handling" run parked at its
   human gate. It prints the URL and the generated passwords. Authentication stays on, `ATLAS_*`
   variables and `.env` are ignored, and Ctrl+C waits for in-flight requests and work before
-  removing the temporary data. New check `scripts/check_demo_stack.py`; the flow-designer runbook
-  `docs/runbooks/demo-stack.md` points the GUI at the stack.
+  removing the temporary data. The parked run's gate gets `approvers`
+  `{"roles": ["approver"], "exclude_requester": true}` on the stack's own copy of the workflow
+  (the bundled pack is unchanged), so `demo-operator`, who started the run, gets
+  `403 approval_not_eligible` and `demo-approver` decides. New check
+  `scripts/check_demo_stack.py`, which also runs from a `git archive` export; the flow-designer
+  runbook `docs/runbooks/demo-stack.md` points the GUI at the stack.
 - **Approver inbox (U1, flow-designer)** — an `/approvals` inbox (`eligible=me`), decision
   receipts on run detail, a "No eligible approver" notice for unstaffed gates and, for admins, an
   explicit override with a reason. Approver decisions are no longer API-only.
@@ -275,13 +277,13 @@ U0, U1 and U2 live in the flow-designer repository and change no Atlas code.
   organisation SSO (GM-21), and the unqualified signing, model-key and tool-list claims (GM-09,
   GM-14, GM-15; narrower rows are enforced): see the [guarantee matrix](specs/guarantee-matrix.md).
 - **Carried over** — the CDR schema, provisioning target, BYOK save-key endpoint and HA remain
-  open external confirmations; the demo's gate does not yet set `approvers` with
-  `exclude_requester`.
+  open external confirmations.
 
 ## Verification
 
 The release gate is `./scripts/gate.sh` (hermetic, offline) plus `./scripts/lint.sh` (pinned
-ruff, bandit and mypy); both were green from a clean tree at the wrap on 2026-12-03. New hermetic
+ruff, bandit and mypy); both were green from a clean tree at the wrap on 2026-12-03 and again at
+the release commit on 2026-12-04. New hermetic
 checks in this release: `check_guarantees.py`, `check_audit_chain.py`, `check_gate_approvers.py`,
 `check_gate_required.py`, `check_governance_proof.py` and `check_demo_stack.py`, each
 mutation-tested, plus `check_workflow_status.py` and `notify/check_notify.py`.

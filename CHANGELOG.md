@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-[Draft release notes for v0.3.0](docs/RELEASE_NOTES_v0.3.0.md) (not tagged or released)
+## [0.3.0] - 2026-12-04
+
+[Release notes](docs/RELEASE_NOTES_v0.3.0.md)
 
 ### Fixed
 
@@ -382,6 +384,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   guides, concepts reference, API reference, OpenAPI spec, workflow examples,
   visual workflow builder specification, architecture/planning docs, and license.
 
-[Unreleased]: https://github.com/kaebmoo/atlas-control-plane/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/kaebmoo/atlas-control-plane/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/kaebmoo/atlas-control-plane/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kaebmoo/atlas-control-plane/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kaebmoo/atlas-control-plane/releases/tag/v0.1.0
